@@ -60,7 +60,7 @@ journal via Podman's journald driver):
 
 | Container | Image | Role |
 | --- | --- | --- |
-| `carlos` | `localhost/carlos-app` (built here) | CARLOS on Tomcat 11 / JDK 21, context path `/carlos` |
+| `carlos` | `localhost/carlos-app` (built here) | CARLOS on Tomcat 11 / JDK 25, context path `/carlos` |
 | `drugref` | `localhost/carlos-drugref` (built here) | DrugRef2026 drug/interaction lookups, Tomcat on `127.0.0.1:8180` |
 | `db` | `mariadb` (official) | MariaDB, reuses the existing datadir; binds in-pod loopback only — host admin via the unix socket at `$EMR_HOME/run/db-socket` or `podman exec` |
 | `mysqld-exporter` | `quay.io/prometheus/mysqld-exporter` | *obs-profile-gated* — MariaDB metrics on pod loopback `:9104` (least-priv `exporter` account; runs non-root); not rendered when `carlos_obs_enabled: false` |
@@ -115,7 +115,7 @@ Files:
   GitHub — or, when the pinned release publishes one, downloads the release's
   WAR asset instead (sha256-verified `download` stage, selected by
   `carlos-ctl build` via `CARLOS_WAR_STAGE=download`) — and bakes it into
-  `tomcat:11.0-jdk21-temurin`
+  `tomcat:11.0-jdk25-temurin`
 - `Containerfile.drugref` — same pattern for DrugRef2026 (`drugref2.war`),
   including the release-WAR `download` stage; mirrors the upstream
   devcontainer's drugref service
@@ -1005,7 +1005,7 @@ upstream migration README stays authoritative for both provinces.
 | | openo-app (old) | carlos-app (new) |
 | --- | --- | --- |
 | App image | `localhost/open-o-mc-demo` + `/workspace` source and `.m2` mounts | WAR baked into `localhost/carlos-app` at build time; no source/Maven mounts |
-| Runtime | older Tomcat / JVM with CMS GC flags | Tomcat 11, JDK 21, G1 GC (`-XX:+UseConcMarkSweepGC` etc. no longer exist and would abort the JVM) |
+| Runtime | older Tomcat / JVM with CMS GC flags | Tomcat 11, JDK 25, G1 GC (`-XX:+UseConcMarkSweepGC` etc. no longer exist and would abort the JVM) |
 | Context path | `/oscar` | `/carlos` (`/` redirects) |
 | Properties | `oscar.properties` secret → `/root/oscar.properties` | host file, assembled by an initContainer into a tmpfs `emptyDir` at `/run/carlos-config/carlos.properties` via `-Dcarlos_override_properties` |
 | Documents | `/var/lib/OpenoDocument` | `/var/lib/CarlosDocument` (host dir renamed once by the playbook; compat mount at the old paths) |
