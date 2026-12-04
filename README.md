@@ -1273,9 +1273,12 @@ refuses, at the edge:
 There is no HTTP-to-HTTPS redirect. Port 80 is not served; in acme mode
 certbot borrows it only while a renewal runs.
 
-**In the application.** CARLOS's `RateLimitFilter` is on and enforcing
-(`carlos_rate_limit_enabled`, `carlos_rate_limit_mode`), with the WAR's own
-tiers, each counted per address over a fixed 60-second window:
+**In the application.** CARLOS's `RateLimitFilter` is on and enforcing, with
+the WAR's own tiers, each counted per address over a fixed 60-second window.
+`carlos_rate_limit_enabled` and `carlos_rate_limit_mode` fill in the
+`WAF_RATE_LIMIT_ENABLED` and `WAF_RATE_LIMIT_MODE` lines when the play first
+renders `carlos.properties`; on an existing install, edit the lines there.
+The tiers:
 
 - 3000 requests overall, static assets included;
 - 30 to `/login`, `/mfa/…` and `/ws/LoginService`;
@@ -1332,9 +1335,20 @@ If clinic staff hit a tier, you have two options:
 
 - **Raise the tier.** Edit the `WAF_RATE_LIMIT_*` lines of the installed
   `carlos.properties` (operator-owned), then `carlos-ctl play`.
-- **Switch the in-app limiter to log-only.** Set
-  `carlos_rate_limit_mode: detect`. The in-app 429s become log lines, and the
-  WAF zones stay on.
+- **Switch the in-app limiter to log-only.** The in-app 429s become log
+  lines, and the WAF zones stay on. Two steps, because `carlos.properties`
+  is rendered once and then operator-owned:
+  1. Set `WAF_RATE_LIMIT_MODE=detect` in the installed
+     `$EMR_HOME/container/conf/carlos/carlos.properties`, then run
+     `carlos-ctl play`. The play restarts the app pod, and CARLOS reads the
+     file again.
+  2. Set `carlos_rate_limit_mode: detect` in host_vars too. It changes
+     nothing on this install, but a reinstall renders the file with it.
+
+  If you do only step 2, the play prints a NOTE that the installed file
+  still enforces. The same applies to `carlos_rate_limit_enabled: false` and
+  `WAF_RATE_LIMIT_ENABLED=false`. To undo either, set the line back to
+  `enforce` or `true` and run `carlos-ctl play`.
 
 **Getting real client addresses back.** podman 6.0 added an experimental
 forwarder that keeps the client's address. To use it, set this in the
@@ -1805,7 +1819,7 @@ can find every accepted risk and every knob that changes it in one place.
 | 14 | **Maven dependency cache** (`--mount=type=cache`) survives `podman build --no-cache` — a dependency fetched in a prior build is reused without re-verification. For a fully pristine audited release, wipe the build cache volume first (`podman system prune --build-cache`, service user) so the dependency-lock check resolves a fresh tree | Containerfile comments; build docs | wipe the cache before a release build |
 | 15 | **`tini`/`unzip` install unpinned** inside the digest-pinned base (same-distro-snapshot versions vary as the repo moves) and the images build with `-DskipTests` (upstream CI is the test authority; the post-build smoke + `rebuild` readiness gate the deploy path) | Containerfile comments | accepted — the digest-pinned base bounds the drift |
 | 16 | **Manual `mariadb-hot` physical snapshots are never reaped** — retention is the operator's (the disk monitor and the reclaim order below are the backstop) | Native MariaDB physical backups section; disk-reclaim order | delete analysed snapshots by hand |
-| 17 | **Client addresses are not preserved** under the rootless engine (podman `rootlessport`): the WAF, Tomcat and the audit trail record one shared edge-network address for every client, and every per-address throttle (nginx zones, the in-app rate-limit tiers, the login lockout) is one budget shared by the whole clinic and anyone who can reach the front door. An outsider who floods a credential route also 429s the clinic's logins until the flood stops or the window turns over | [Front-door throttling](#front-door-throttling); `conf/waf/nginx-limits.conf` | keep the front door off the internet (LAN/VPN); podman ≥ 6.0 `rootless_port_forwarder = "pasta"` (experimental) restores client addresses; raise a tier in `carlos.properties` or set `carlos_rate_limit_mode: detect` |
+| 17 | **Client addresses are not preserved** under the rootless engine (podman `rootlessport`): the WAF, Tomcat and the audit trail record one shared edge-network address for every client, and every per-address throttle (nginx zones, the in-app rate-limit tiers, the login lockout) is one budget shared by the whole clinic and anyone who can reach the front door. An outsider who floods a credential route also 429s the clinic's logins until the flood stops or the window turns over | [Front-door throttling](#front-door-throttling); `conf/waf/nginx-limits.conf` | keep the front door off the internet (LAN/VPN); podman ≥ 6.0 `rootless_port_forwarder = "pasta"` (experimental) restores client addresses; raise a tier, or set `WAF_RATE_LIMIT_MODE=detect`, in the installed `carlos.properties`, then `carlos-ctl play` |
 
 Review cadence suggestion: re-read this table (and re-run `carlos-ctl check`
 + `alert-test`) at every major upgrade and at least annually, and record the
@@ -2551,11 +2565,17 @@ Behavior changes an existing install should review before/after pulling:
     - the empty `login_local_ip` in `carlos.properties`.
 
     The play prints a drift WARNING for the three conf files. For
-    `carlos.properties` it warns when the installed file still has
-    `WAF_RATE_LIMIT_ENABLED=false`, `WAF_RATE_LIMIT_MODE=detect` or a
-    non-empty `login_local_ip`. The DrugRef image bakes the new
-    `server.xml` as its default, but the installed copy is the one mounted
-    over it.
+    `carlos.properties` it warns when the installed file turns the in-app
+    limiter off, leaves it log-only or sets a non-empty `login_local_ip`.
+    It reads the file as CARLOS does: `key value` and `key: value` lines
+    count, the last duplicate wins, only `true`, `yes` or `on` (any case)
+    turn the limiter on, and only `enforce` (any case) answers 429. A
+    host_vars `carlos_rate_limit_mode: detect` or
+    `carlos_rate_limit_enabled: false` that the installed file does not
+    reflect gets a NOTE (see
+    [Front-door throttling](#front-door-throttling)). The DrugRef image
+    bakes the new `server.xml` as its default, but the installed copy is the
+    one mounted over it.
   - **Why `carlos.properties` matters.** The old template's explicit
     `WAF_RATE_LIMIT_ENABLED=false` and `login_local_ip=192.168` override
     the WAR's enforcing, empty defaults. Until you merge them, the in-app

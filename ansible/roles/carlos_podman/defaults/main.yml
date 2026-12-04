@@ -177,7 +177,11 @@ carlos_waf_server_aliases: []
 # carlos.properties), on and enforcing like the WAR's own default. The tier
 # values follow the WAR and are not knobs here; see README "Front-door
 # throttling" for who shares a budget under the rootless engine before
-# turning this off or to 'detect' (log-only) during an incident.
+# turning this off or to 'detect' (log-only) during an incident. Both fill in
+# carlos.properties only when the play first renders it (operator-owned
+# afterwards): on an existing install set WAF_RATE_LIMIT_ENABLED /
+# WAF_RATE_LIMIT_MODE in that file and run carlos-ctl play. The play prints a
+# NOTE when these knobs ask for less than the installed file does.
 carlos_rate_limit_enabled: true
 carlos_rate_limit_mode: enforce
 # Host default-deny firewall (input policy drop + explicit allows). ON by

@@ -11,31 +11,51 @@
 # the WAR's (now enforcing, empty) defaults, so the in-app limiter stays off
 # and the PIN/lockout exemption stays on after an upgrade. Same contract as
 # the security-conf drift check: say so loudly, never rewrite an operator's
-# line.
+# line. The reverse holds too: carlos_rate_limit_enabled/_mode only reach the
+# file when it is first rendered, so turning the limiter down in host_vars
+# on an existing install changes nothing until the file is edited.
+#
+# The file is read by the role's carlos_properties_posture filter
+# (filter_plugins/carlos_properties.py), which follows java.util.Properties
+# syntax (`key value` and `key:value` lines, comments, continuations, the last
+# duplicate wins) and CARLOS's own reading of each key: only true/yes/on, in
+# any case, turn the limiter on, and only `enforce`, in any case, makes it
+# answer 429. It returns booleans, never file text.
 ---
 - name: Assess the installed carlos.properties' rate-limit / local-IP posture
-  # set_fact under no_log: the expression reads the whole file, db password
+  # set_fact under no_log: the filter reads the whole file, db password
   # included, and must never be echoed by a failure or -vvv. Only the
   # findings (fixed strings) leave this task.
   ansible.builtin.set_fact:
     _carlos_rate_posture: >-
-      {{ ([] if not (carlos_rate_limit_enabled | bool)
-              or _props is not search('(?m)^[ \t]*WAF_RATE_LIMIT_ENABLED[ \t]*[=:][ \t]*false[ \t]*$')
-          else ['sets WAF_RATE_LIMIT_ENABLED=false (in-app limiter off)'])
+      {{ ([] if not (carlos_rate_limit_enabled | bool) or _posture.rate_limit_enabled
+          else ['sets WAF_RATE_LIMIT_ENABLED to a value other than true, yes or on'
+                ' (in-app limiter off)'])
          + ([] if not (carlos_rate_limit_enabled | bool) or carlos_rate_limit_mode == 'detect'
-              or _props is not search('(?m)^[ \t]*WAF_RATE_LIMIT_MODE[ \t]*[=:][ \t]*detect[ \t]*$')
-          else ['sets WAF_RATE_LIMIT_MODE=detect (log only, never 429)'])
-         + ([] if _props is not search('(?m)^[ \t]*login_local_ip[ \t]*[=:][ \t]*\S')
+                 or _posture.rate_limit_enforcing
+          else ['sets WAF_RATE_LIMIT_MODE to a value other than enforce'
+                ' (log only, never 429)'])
+         + ([] if not _posture.login_local_ip_set
           else ['sets a non-empty login_local_ip']) }}
+    # host_vars asking for LESS than the installed file does: the knob only
+    # reached the file if the file was rendered after it was set.
+    _carlos_rate_unapplied: >-
+      {{ [] if not (_exists | bool)
+         else (['carlos_rate_limit_enabled is false, but the installed file'
+                ' leaves the in-app limiter on (set WAF_RATE_LIMIT_ENABLED=false)']
+               if not (carlos_rate_limit_enabled | bool) and _posture.rate_limit_enabled
+               else ['carlos_rate_limit_mode is detect, but the installed file'
+                     ' still enforces (set WAF_RATE_LIMIT_MODE=detect)']
+               if (carlos_rate_limit_enabled | bool) and carlos_rate_limit_mode == 'detect'
+                  and _posture.rate_limit_enabled and _posture.rate_limit_enforcing
+               else []) }}
   vars:
     # A skipped slurp (no file yet: --check on a fresh host) reads as empty,
-    # so the fact is always (re)set and never carries a stale finding. The
-    # limiter findings are skipped when the role itself asks for the limiter
-    # off / log-only (carlos_rate_limit_enabled / carlos_rate_limit_mode).
-    _props: "{{ _carlos_props_body.content | default('') | b64decode }}"
+    # so the facts are always (re)set and never carry a stale finding; an
+    # empty file reads as the WAR's defaults (limiter on, enforcing).
+    _exists: "{{ _carlos_props_stat.stat.exists | default(false) }}"
+    _posture: "{{ _carlos_props_body.content | default('') | b64decode | carlos_properties_posture }}"
   no_log: true
-  # [ \t], never \s: \s also matches the newline, so `login_local_ip=` on
-  # one line would "find" the first character of the next.
 
 - name: Warn when the installed carlos.properties disables the in-app limiter or sets login_local_ip
   ansible.builtin.debug:
@@ -51,3 +71,14 @@
       the "Rate Limiting" block and the login_local_ip line from
       ansible/roles/carlos_podman/templates/carlos.properties.j2, then play.
   when: _carlos_rate_posture | default([]) | length > 0
+
+- name: Note when host_vars turn the in-app limiter down but the installed carlos.properties does not
+  ansible.builtin.debug:
+    msg: >-
+      NOTE: {{ _carlos_rate_unapplied | join('; ') }} in
+      {{ carlos_conf_dir }}/carlos/carlos.properties. That file is
+      operator-owned: carlos_rate_limit_enabled and carlos_rate_limit_mode
+      only fill it in when the play first renders it. Edit the line there,
+      then run 'carlos-ctl play', which restarts the app pod so CARLOS reads
+      the new value.
+  when: _carlos_rate_unapplied | default([]) | length > 0

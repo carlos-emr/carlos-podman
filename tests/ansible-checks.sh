@@ -1130,7 +1130,9 @@ echo "==> upgrade advisory: a pre-throttling carlos.properties is flagged, never
 # probe) run here against such a file: they must name each finding, must not
 # echo the file (it holds the db password), and must leave it alone. The full
 # role cannot drive this: a pre-created conf tree trips check mode's owner
-# lookups for the throwaway service user.
+# lookups for the throwaway service user. include_role (not import_tasks)
+# loads the role as the playbook does, filter_plugins included: the tasks read
+# the file through the role's carlos_properties_posture filter.
 posture_play="$WORK/plays/posture.yml"
 cat > "$posture_play" <<'YML'
 - hosts: localhost
@@ -1152,7 +1154,9 @@ cat > "$posture_play" <<'YML'
       no_log: true
       when: _carlos_props_stat.stat.exists | default(false)
     - name: The role's own advisory tasks
-      ansible.builtin.import_tasks: ../roles/carlos_podman/tasks/properties_posture.yml
+      ansible.builtin.include_role:
+        name: carlos_podman
+        tasks_from: properties_posture.yml
 YML
 posture_run() {  # posture_run <emr_home> <log> [extra -e args...]
     local home="$1" log="$2"; shift 2
@@ -1173,9 +1177,8 @@ if ! posture_run "$WORK/posture-stale" "$WORK/posture-stale.log"; then
     tail -20 "$WORK/posture-stale.log"
     fail=1
 fi
-for want in "WAF_RATE_LIMIT_ENABLED=false (in-app limiter off)" \
-            "WAF_RATE_LIMIT_MODE=detect (log only, never 429)" \
-            "sets a non-empty login_local_ip"; do
+posture_findings=("(in-app limiter off)" "(log only, never 429)" "sets a non-empty login_local_ip")
+for want in "${posture_findings[@]}"; do
     if ! grep -qF "$want" "$WORK/posture-stale.log"; then
         echo "FAIL: the stale-posture advisory did not report: $want"
         fail=1
@@ -1209,6 +1212,66 @@ for home in posture-current posture-none; do
         fail=1
     fi
 done
+# CARLOS loads the file with java.util.Properties and then reads each value
+# its own way: `key value` and `key : value` lines count; only true/yes/on, in
+# any case, turn the limiter on; only `enforce`, in any case, answers 429.
+mkdir -p "$WORK/posture-variant/container/conf/carlos"
+cat > "$WORK/posture-variant/container/conf/carlos/carlos.properties" <<'PROPS'
+db_name=variant-canary-must-not-print
+login_local_ip 192.168
+WAF_RATE_LIMIT_ENABLED : FALSE
+WAF_RATE_LIMIT_MODE   Enforcing
+PROPS
+posture_run "$WORK/posture-variant" "$WORK/posture-variant.log" || fail=1
+for want in "${posture_findings[@]}"; do
+    if ! grep -qF "$want" "$WORK/posture-variant.log"; then
+        echo "FAIL: the advisory missed a line CARLOS honours: $want"
+        fail=1
+    fi
+done
+if grep -q "variant-canary-must-not-print" "$WORK/posture-variant.log"; then
+    echo "FAIL: the posture advisory echoed carlos.properties content"
+    fail=1
+fi
+# ...and no finding for lines CARLOS never applies: comments, a continuation
+# line, a duplicate the last one overrides, a login_local_ip with no prefix.
+mkdir -p "$WORK/posture-benign/container/conf/carlos"
+cat > "$WORK/posture-benign/container/conf/carlos/carlos.properties" <<'PROPS'
+# WAF_RATE_LIMIT_ENABLED=false
+! login_local_ip=192.168
+WAF_RATE_LIMIT_ENABLED=false
+WAF_RATE_LIMIT_ENABLED = On
+WAF_RATE_LIMIT_MODE=ENFORCE
+note=first line \
+    login_local_ip=10.89
+login_local_ip = ,
+PROPS
+posture_run "$WORK/posture-benign" "$WORK/posture-benign.log" || fail=1
+if grep -qF "WARNING:" "$WORK/posture-benign.log"; then
+    echo "FAIL: the advisory flagged a line CARLOS does not apply"
+    grep -F "WARNING:" "$WORK/posture-benign.log" | head -3
+    fail=1
+fi
+# Turning the limiter DOWN in host_vars reaches only a freshly rendered file;
+# on an existing install the advisory says the installed file still enforces,
+# and stays quiet on a fresh host, where the render applies the knob.
+posture_run "$WORK/posture-current" "$WORK/posture-detect.log" \
+    -e carlos_rate_limit_mode=detect || fail=1
+posture_run "$WORK/posture-current" "$WORK/posture-off.log" \
+    -e carlos_rate_limit_enabled=false || fail=1
+posture_run "$WORK/posture-none" "$WORK/posture-none-detect.log" \
+    -e carlos_rate_limit_mode=detect || fail=1
+for pair in "posture-detect|carlos_rate_limit_mode is detect, but the installed file still enforces" \
+            "posture-off|carlos_rate_limit_enabled is false, but the installed file leaves the in-app limiter on"; do
+    if ! grep -qF "${pair#*|}" "$WORK/${pair%%|*}.log"; then
+        echo "FAIL: ${pair%%|*}: no note that host_vars did not reach the installed file"
+        fail=1
+    fi
+done
+if grep -qF "NOTE:" "$WORK/posture-none-detect.log"; then
+    echo "FAIL: the unapplied-knob note fired on a fresh host"
+    fail=1
+fi
 
 echo "==> vmalert rules: aggregated ingestion alert + memory/load coverage"
 # LogIngestionStalled must aggregate: VictoriaLogs exports the counter per

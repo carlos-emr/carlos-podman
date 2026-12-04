@@ -1221,8 +1221,10 @@ referral_no.pattern=^[a-zA-Z0-9]*$
 # the WAR's own src/main/resources/carlos.properties default; keep them in step
 # when that file changes. The WAF in front adds its own per-address throttles
 # on the credential and API routes (conf/waf/nginx-limits.conf); this is the
-# second, in-application layer behind them. Toggle with the role variables
-# carlos_rate_limit_enabled / carlos_rate_limit_mode ("detect" logs only).
+# second, in-application layer behind them. The ENABLED and MODE lines come
+# from the role variables carlos_rate_limit_enabled / carlos_rate_limit_mode
+# ("detect" logs only) when this file is first rendered; on an installed copy
+# edit them here, then run carlos-ctl play (it restarts the app pod).
 #
 # WHOSE ADDRESS IS COUNTED: request.getRemoteAddr(), which Tomcat's
 # RemoteIpValve (conf/tomcat/server.xml) has already replaced with the single
