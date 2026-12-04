@@ -1305,7 +1305,11 @@ The tiers:
 - 30 to `/ws/rs/soapTokens` (SOAP token revocation), counted on that tier
   alone (`WAF_RATE_LIMIT_INDEPENDENT_PATHS`): it takes nothing from the 3000
   and is still served once they are used up, so an administrator can revoke a
-  token while the token, or the clinic's other traffic, has spent them;
+  token while the token, or the clinic's other traffic, has spent them.
+  CARLOS reads that setting from 2026.08.0-beta10 (carlos-emr/carlos#6509).
+  An older WAR ignores the line and counts revocation against the 3000 as
+  well, so there it answers 429 once the 3000 are spent; change the account's
+  password instead, as described above;
 - 1200 to the rest of `/ws/…`.
 
 Excess requests get 429 with `Retry-After`. `login_local_ip` is now empty.
