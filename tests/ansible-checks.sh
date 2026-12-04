@@ -1317,6 +1317,14 @@ elif ! grep -qF "applies the zone(s) carlos_wsrevoke, but neither" "$WORK/zonepa
     echo "FAIL: the zone-pair refusal did not name the missing zone:"
     tail -20 "$WORK/zonepair-stale.log"
     fail=1
+# The WAF pod mounts the limits file, so the way out must replace it in place:
+# a file removed first is missing at any WAF restart before the play puts one
+# back, and nginx then cannot start.
+elif ! grep -qF "or copy the shipped file over yours" "$WORK/zonepair-stale.log" || \
+     grep -qiF "remove that file" "$WORK/zonepair-stale.log"; then
+    echo "FAIL: the zone-pair refusal does not tell the operator to replace the limits file in place:"
+    tail -20 "$WORK/zonepair-stale.log"
+    fail=1
 fi
 if [[ "$(sha256sum < "$zp_dir/nginx-limits.conf")" != "$zp_sum" ]] || \
    [[ -e "$zp_dir/default.conf.template" ]]; then

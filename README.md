@@ -2590,7 +2590,10 @@ Behavior changes an existing install should review before/after pulling:
     refuse the whole config at the next WAF start. The play then stops,
     names the missing zones and changes nothing. Copy those
     `limit_req_zone`/`limit_conn_zone` lines from `conf/waf/nginx-limits.conf`
-    into yours, or remove yours to take the shipped file, and play again.
+    into yours, or copy the shipped file over yours, and play again. Replace
+    the file in place rather than deleting it first: the WAF pod mounts that
+    path, so a WAF restart before the play installs a replacement would fail
+    to start and leave HTTPS down.
   - **Five changes need merging by hand.** These files are operator-owned
     and not overwritten:
     - `rejectSuspiciousURIs` in `conf/tomcat/server.xml`;

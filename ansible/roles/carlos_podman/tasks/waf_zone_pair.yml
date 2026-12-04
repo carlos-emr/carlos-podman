@@ -8,11 +8,11 @@
 # only the http-level files the WAF pod mounts into /etc/nginx/conf.d
 # (nginx-limits.conf, nginx-headers.conf) can DECLARE them. Each of the three
 # installs with force: false, so they are operator-owned and change one at a
-# time: an operator who takes a newer template (by removing theirs, as the
-# drift WARNING invites) while keeping an older nginx-limits.conf gets a
-# template that names a zone nothing declares. nginx then refuses the whole
-# config ("zero size shared memory zone") at the next WAF start, and the HTTPS
-# front door stays down until the files are reconciled.
+# time: an operator who takes a newer template while keeping an older
+# nginx-limits.conf gets a template that names a zone nothing declares. nginx
+# then refuses the whole config ("zero size shared memory zone") at the next
+# WAF start, and the HTTPS front door stays down until the files are
+# reconciled.
 #
 # The check reads the EFFECTIVE set: the installed file where there is one,
 # otherwise the shipped file the install step is about to put there. It only
@@ -90,5 +90,8 @@
       WAF start and take the HTTPS front door down, so the play stops here
       with nothing changed. Copy the matching limit_req_zone /
       limit_conn_zone line(s) from conf/waf/nginx-limits.conf in the repo into
-      {{ carlos_conf_dir }}/waf/nginx-limits.conf (or remove that file to take
-      the shipped one), then re-run the play.
+      {{ carlos_conf_dir }}/waf/nginx-limits.conf, or copy the shipped file
+      over yours (cp conf/waf/nginx-limits.conf
+      {{ carlos_conf_dir }}/waf/nginx-limits.conf), then re-run the play.
+      Do not delete the file first: the WAF pod mounts that path, so a WAF
+      restart before the play installs a replacement would fail to start.
