@@ -1277,8 +1277,9 @@ WAF_RATE_LIMIT_PATHS=/login=30/60,/mfa/=30/60,/forcepasswordreset=10/60,/forcepa
 # that allowance is used up. Revocation is listed so an administrator can still
 # revoke a SOAP token while that token, or the clinic's other traffic, has used
 # up the address's global allowance. An entry that is not a tier above is
-# skipped, and its requests keep the global counter. CARLOS reads this from
-# 2026.08.0-beta10; an older WAR ignores it and counts every tier globally too.
+# skipped, and its requests keep the global counter. CARLOS reads this from the
+# release that includes carlos-emr/carlos#6509 (planned for 2026.08.0-beta10);
+# an older WAR ignores it and counts every tier globally too.
 WAF_RATE_LIMIT_INDEPENDENT_PATHS=/ws/rs/soapTokens
 
 # IPs exempt from rate limiting (comma-separated). Loopback only: the in-pod

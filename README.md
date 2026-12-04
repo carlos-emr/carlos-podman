@@ -1263,7 +1263,11 @@ flood aimed at `/ws/rs/soapTokens` itself, from an administrator's own address,
 can still exhaust its budget. If a SOAP token revocation answers 429, change the
 account's password (Administration > User Management > Search/Edit/Delete
 Security Records). That invalidates every SOAP token the account holds for good,
-and the page is not under that limit. An expiry date of today or earlier, set on
+and no nginx zone covers that page. It does count against CARLOS's overall
+allowance of 3000 a minute (see the tiers below), so if that is spent from the
+same address (under the rootless engine, by anyone), the page answers 429 too:
+wait for the 60-second window to turn over, or switch the in-app limiter to
+log-only as described under "If clinic staff hit a tier" below. An expiry date of today or earlier, set on
 the same page, also stops every token at once, but only while the date stays:
 the tokens are not deleted. Before you clear the date or move it later, change
 the password or revoke the tokens, or wait the 24 hours after which every token
@@ -1306,10 +1310,11 @@ The tiers:
   alone (`WAF_RATE_LIMIT_INDEPENDENT_PATHS`): it takes nothing from the 3000
   and is still served once they are used up, so an administrator can revoke a
   token while the token, or the clinic's other traffic, has spent them.
-  CARLOS reads that setting from 2026.08.0-beta10 (carlos-emr/carlos#6509).
-  An older WAR ignores the line and counts revocation against the 3000 as
-  well, so there it answers 429 once the 3000 are spent; change the account's
-  password instead, as described above;
+  CARLOS reads that setting from the release that includes
+  carlos-emr/carlos#6509, planned for 2026.08.0-beta10; check the release
+  notes of the WAR you deploy. An older WAR ignores the line and counts
+  revocation against the 3000 as well, so there it answers 429 once the 3000
+  are spent; change the account's password instead, as described above;
 - 1200 to the rest of `/ws/…`.
 
 Excess requests get 429 with `Retry-After`. `login_local_ip` is now empty.
