@@ -97,12 +97,25 @@ _TOKEN = re.compile(
 )
 
 
+# What nginx accepts straight after a closing quote; anything else, a '#'
+# included, it refuses as "unexpected" (ngx_conf_read_token's need_space).
+_AFTER_QUOTE = frozenset(" \t\r\n;{)")
+
+
 def _tokens(text: str) -> List[str]:
     # As the image's PROXY_SSL=on step does (sed over the rendered file).
     text = re.sub(
         r"(?m)^([ \t]*)PROXY_SSL_CONFIG[ \t]*$", r"\1include includes/proxy_backend_ssl.conf;", text
     )
-    return [tok for tok in _TOKEN.findall(text) if not tok.startswith("#")]
+    tokens = []
+    for match in _TOKEN.finditer(text):
+        tok = match.group()
+        if tok[0] in "\"'":
+            after = text[match.end() : match.end() + 1]
+            assert not after or after in _AFTER_QUOTE, f"{after!r} after a closing quote: {tok}"
+        if not tok.startswith("#"):
+            tokens.append(tok)
+    return tokens
 
 
 def _parse(text: str) -> Directive:
@@ -135,6 +148,34 @@ def test_reader_treats_hash_as_nginx_does() -> None:
         ("set", ["$v", "x#y"]),
         ("keepalive", ["1"]),
     ]
+
+
+def test_reader_accepts_separators_after_a_closing_quote() -> None:
+    # Whitespace, ';', '{' or end of input may follow a quoted string.
+    text = 'add_header X "a"\n;\nlocation "/x"{ return 204; }\nset $v \'y\' ;'
+    assert [(d.name, d.args) for d in _parse(text).walk()] == [
+        ("add_header", ["X", "a"]),
+        ("location", ["/x"]),
+        ("return", ["204"]),
+        ("set", ["$v", "y"]),
+    ]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'add_header X "a # b"# comment\n;',
+        'add_header X "a"x;',
+        'add_header X "a""b";',
+        "location /x { add_header X 'a'}",
+    ],
+    ids=["hash", "word", "quote", "brace"],
+)
+def test_reader_refuses_text_directly_after_a_closing_quote(text: str) -> None:
+    # nginx needs a separator after a closing quote and refuses anything else
+    # ("unexpected ..."), so a file this reader accepts must also start nginx.
+    with pytest.raises(AssertionError, match="after a closing quote"):
+        _parse(text)
 
 
 @pytest.fixture(scope="module")
@@ -458,23 +499,19 @@ def test_every_tomcat_connector_rejects_suspicious_uris(server_xml: Path, minimu
 
 
 def test_global_crs_exclusions_are_the_anchored_session_cookie_only() -> None:
-    rules = [
-        line.split()
-        for line in EXCLUSIONS.read_text(encoding="utf-8").splitlines()
-        if line.strip() and not line.lstrip().startswith("#")
+    # Every statement in the file, so any further exclusion fails here until
+    # it is reviewed: these apply to every request on every route, and the
+    # per-request tests read REQUEST-900, not this file. Not among them:
+    # CSRFGuard's session key (OWASP_CSRFTOKEN), which never appears in a
+    # request; an unanchored /JSESSIONID/, which would blind the groups to any
+    # cookie CONTAINING the name; and !ARGS:CSRF-TOKEN, which cannot look at
+    # the request and so would exempt any VALUE of the token on every route and
+    # method, including the GETs and routes CSRFGuard never validates. The
+    # token is exempted per request in REQUEST-900, only in its own shape.
+    assert _statements(EXCLUSIONS) == [
+        ["SecRuleUpdateTargetByTag", "attack-sqli", "!REQUEST_COOKIES:/^JSESSIONID$/"],
+        ["SecRuleUpdateTargetByTag", "attack-xss", "!REQUEST_COOKIES:/^JSESSIONID$/"],
     ]
-    for tag in ('"attack-sqli"', '"attack-xss"'):
-        assert ["SecRuleUpdateTargetByTag", tag, '"!REQUEST_COOKIES:/^JSESSIONID$/"'] in rules
-    code = " ".join(" ".join(r) for r in rules)
-    # CSRFGuard's session key never appears in a request, and an unanchored
-    # cookie name would blind the groups to any cookie CONTAINING it.
-    assert "OWASP_CSRFTOKEN" not in code
-    assert "/JSESSIONID/" not in code
-    # A config-time exclusion cannot look at the request: it would exempt any
-    # VALUE of CSRF-TOKEN on every route and method, including the GETs and
-    # unprotected routes CSRFGuard never validates. The token is exempted per
-    # request in REQUEST-900, and only when it has the token's own shape.
-    assert "CSRF-TOKEN" not in code
 
 
 # --- CRS policy: Debian parity ----------------------------------------------------
@@ -528,15 +565,20 @@ def _split_actions(text: str) -> List[Tuple[str, Optional[str]]]:
     return out
 
 
-def _rule_chains(path: Path) -> List[List[SecRule]]:
+def _statements(path: Path) -> List[List[str]]:
+    """Each directive in a rule file as its words, quotes removed."""
     text = re.sub(r"\\\n\s*", " ", path.read_text(encoding="utf-8"))
+    return [
+        [w[1:-1] if w.startswith('"') else w for w in _SECLANG_TOKEN.findall(line)]
+        for line in (raw.strip() for raw in text.splitlines())
+        if line and not line.startswith("#")
+    ]
+
+
+def _rule_chains(path: Path) -> List[List[SecRule]]:
     chains: List[List[SecRule]] = []
     open_chain = False
-    for line in text.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        words = [w[1:-1] if w.startswith('"') else w for w in _SECLANG_TOKEN.findall(line)]
+    for words in _statements(path):
         rule = SecRule(words)
         if open_chain:
             assert rule.directive == "SecRule", f"chain broken by {rule.directive}"
