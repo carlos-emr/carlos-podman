@@ -2575,7 +2575,13 @@ Behavior changes an existing install should review before/after pulling:
     `REQUEST-900` without the CDS rule refuses every CDS chunk upload (CRS
     920420). One without rules 10150 and 10151 lets the CSRF token's dashes
     score as SQL characters from paranoia 3 and refuse every form POST at
-    paranoia 4.
+    paranoia 4. A kept `nginx-limits.conf` is checked before anything is
+    installed: if it (with `nginx-headers.conf`) does not declare every zone
+    that the server template applies, such as `carlos_wsrevoke`, nginx would
+    refuse the whole config at the next WAF start. The play then stops,
+    names the missing zones and changes nothing. Copy those
+    `limit_req_zone`/`limit_conn_zone` lines from `conf/waf/nginx-limits.conf`
+    into yours, or remove yours to take the shipped file, and play again.
   - **Five changes need merging by hand.** These files are operator-owned
     and not overwritten:
     - `rejectSuspiciousURIs` in `conf/tomcat/server.xml`;

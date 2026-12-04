@@ -1273,6 +1273,89 @@ if grep -qF "NOTE:" "$WORK/posture-none-detect.log"; then
     fail=1
 fi
 
+echo "==> WAF zone pair: a kept limits file must declare every zone the template applies"
+# default.conf.template APPLIES limit_req/limit_conn zones that only the
+# http-level files in conf.d can DECLARE, and each file installs force:false on
+# its own. A kept nginx-limits.conf that predates a zone the template now
+# applies makes nginx refuse the whole config ("zero size shared memory zone")
+# at the next WAF start, taking the front door down. The REAL task file runs
+# here against seeded install trees (the full role cannot drive a pre-created
+# conf tree in check mode; see the posture block above). It must refuse the
+# mismatch, name the zone, and leave the operator's files alone.
+zonepair_play="$WORK/plays/zonepair.yml"
+cat > "$zonepair_play" <<'YML'
+- hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - "{{ playbook_dir }}/../roles/carlos_podman/defaults/main.yml"
+    - "{{ playbook_dir }}/../roles/carlos_podman/vars/main.yml"
+  tasks:
+    - name: The role's own WAF zone-pair check
+      ansible.builtin.include_role:
+        name: carlos_podman
+        tasks_from: waf_zone_pair.yml
+YML
+zonepair_run() {  # zonepair_run <emr_home> <log>
+    ANSIBLE_ROLES_PATH="$ROOT/ansible/roles" \
+        ansible-playbook -i localhost, -e "carlos_emr_home=$1" "$zonepair_play" > "$2" 2>&1
+}
+zonepair_seed() {  # zonepair_seed <name> — an empty install tree; echoes its waf dir
+    mkdir -p "$WORK/$1/container/conf/waf"
+    echo "$WORK/$1/container/conf/waf"
+}
+shipped_limits="$ROOT/conf/waf/nginx-limits.conf"
+# 1. Refused: a kept limits file from before carlos_wsrevoke existed. The
+#    shipped template is the one the play would install next to it.
+zp_dir="$(zonepair_seed zonepair-stale)"
+grep -v 'zone=carlos_wsrevoke:' "$shipped_limits" > "$zp_dir/nginx-limits.conf"
+zp_sum="$(sha256sum < "$zp_dir/nginx-limits.conf")"
+if zonepair_run "$WORK/zonepair-stale" "$WORK/zonepair-stale.log"; then
+    echo "FAIL: a kept nginx-limits.conf without carlos_wsrevoke was NOT refused"
+    fail=1
+elif ! grep -qF "carlos_wsrevoke" "$WORK/zonepair-stale.log" || \
+     ! grep -qF "declares no such zone" "$WORK/zonepair-stale.log"; then
+    echo "FAIL: the zone-pair refusal did not name the missing zone:"
+    tail -20 "$WORK/zonepair-stale.log"
+    fail=1
+fi
+if [[ "$(sha256sum < "$zp_dir/nginx-limits.conf")" != "$zp_sum" ]] || \
+   [[ -e "$zp_dir/default.conf.template" ]]; then
+    echo "FAIL: the zone-pair check wrote into the operator's WAF conf dir"
+    fail=1
+fi
+# 2. Refused: a commented-out declaration is not a declaration, and a kept
+#    template counts as the template (its own limit_conn zone is checked too).
+zp_dir="$(zonepair_seed zonepair-comment)"
+sed 's/^limit_conn_zone \(.*zone=carlos_login_conn:.*\)$/# limit_conn_zone \1/' \
+    "$shipped_limits" > "$zp_dir/nginx-limits.conf"
+cp "$ROOT/conf/waf/default.conf.template" "$zp_dir/"
+if zonepair_run "$WORK/zonepair-comment" "$WORK/zonepair-comment.log" || \
+   ! grep -qF "carlos_login_conn" "$WORK/zonepair-comment.log"; then
+    echo "FAIL: a commented-out limit_conn_zone was taken as declared"
+    tail -20 "$WORK/zonepair-comment.log"
+    fail=1
+fi
+# 3. Accepted: a fresh host (nothing installed: the shipped pair), an operator
+#    who retuned rates and added a zone of their own, and one who moved a
+#    declaration into nginx-headers.conf (also http level, also in conf.d).
+zonepair_seed zonepair-fresh > /dev/null
+zp_dir="$(zonepair_seed zonepair-tuned)"
+sed 's/rate=1r\/s;/rate=2r\/s;/' "$shipped_limits" > "$zp_dir/nginx-limits.conf"
+echo 'limit_req_zone $binary_remote_addr zone=site_extra:1m rate=5r/s;' >> "$zp_dir/nginx-limits.conf"
+zp_dir="$(zonepair_seed zonepair-moved)"
+grep -v 'zone=carlos_wsrevoke:' "$shipped_limits" > "$zp_dir/nginx-limits.conf"
+{ cat "$ROOT/conf/waf/nginx-headers.conf"
+  echo 'limit_req_zone $binary_remote_addr zone=carlos_wsrevoke:10m rate=1r/s;'
+} > "$zp_dir/nginx-headers.conf"
+for home in zonepair-fresh zonepair-tuned zonepair-moved; do
+    if ! zonepair_run "$WORK/$home" "$WORK/$home.log"; then
+        echo "FAIL: the zone-pair check refused a consistent pair ($home):"
+        tail -20 "$WORK/$home.log"
+        fail=1
+    fi
+done
+
 echo "==> vmalert rules: aggregated ingestion alert + memory/load coverage"
 # LogIngestionStalled must aggregate: VictoriaLogs exports the counter per
 # ingestion protocol and only jsonline is used, so an unaggregated == 0 fires

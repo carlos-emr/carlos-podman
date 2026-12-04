@@ -1,0 +1,84 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 CARLOS Contributors
+# Refuse a WAF config whose server template applies a throttling zone that no
+# http-level file declares. Imported by instance.yml BEFORE the verbatim conf
+# files are installed and before the WAF pod spec is re-rendered.
+#
+# default.conf.template (server blocks) APPLIES limit_req / limit_conn zones;
+# only the http-level files the WAF pod mounts into /etc/nginx/conf.d
+# (nginx-limits.conf, nginx-headers.conf) can DECLARE them. Each of the three
+# installs with force: false, so they are operator-owned and change one at a
+# time: an operator who takes a newer template (by removing theirs, as the
+# drift WARNING invites) while keeping an older nginx-limits.conf gets a
+# template that names a zone nothing declares. nginx then refuses the whole
+# config ("zero size shared memory zone") at the next WAF start, and the HTTPS
+# front door stays down until the files are reconciled.
+#
+# The check reads the EFFECTIVE set: the installed file where there is one,
+# otherwise the shipped file the install step is about to put there. It only
+# reads; it never writes an operator file, so stopping here leaves the running
+# WAF and its mounted files exactly as they were. Comments are stripped before
+# matching, so a commented-out declaration does not count.
+---
+- name: Read the installed WAF server template and zone files (if any)
+  ansible.builtin.slurp:
+    src: "{{ carlos_conf_dir }}/{{ item }}"
+  loop:
+    - waf/default.conf.template
+    - waf/nginx-limits.conf
+    - waf/nginx-headers.conf
+  register: _carlos_waf_zone_files
+  # A missing file is the fresh-host case, resolved to the shipped copy below.
+  failed_when: false
+  # Read-only, and the answer is needed in --check (the drift review) too.
+  check_mode: false
+
+- name: Resolve the effective WAF zone files (installed copy, else the shipped one)
+  ansible.builtin.set_fact:
+    _carlos_waf_effective: >-
+      {{ _carlos_waf_effective | default({})
+         | combine({item.item: (item.content | b64decode)
+                    if item.content is defined
+                    else lookup('ansible.builtin.file',
+                                playbook_dir ~ '/../conf/' ~ item.item)}) }}
+  loop: "{{ _carlos_waf_zone_files.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+- name: Refuse a WAF server template that applies a zone no http-level file declares
+  vars:
+    _tpl: >-
+      {{ _carlos_waf_effective['waf/default.conf.template']
+         | regex_replace('(?m)#.*$', '') }}
+    # Comments are stripped per file BEFORE joining, so a last-line comment in
+    # one file cannot swallow the other's first line. (Folded YAML: the
+    # backslashes below reach the regex engine as written.)
+    _http: >-
+      {{ (_carlos_waf_effective['waf/nginx-limits.conf']
+          | regex_replace('(?m)#.*$', ''))
+         ~ ' '
+         ~ (_carlos_waf_effective['waf/nginx-headers.conf']
+            | regex_replace('(?m)#.*$', '')) }}
+    # `limit_req zone=NAME ...;` and `limit_conn NAME N;` — the directive name
+    # followed by whitespace, so limit_req_status / limit_conn_zone never match.
+    _applied: >-
+      {{ ((_tpl | regex_findall('\blimit_req\s+zone=([A-Za-z0-9_]+)'))
+          + (_tpl | regex_findall('\blimit_conn\s+([A-Za-z0-9_]+)\s')))
+         | unique | sort }}
+    _declared: >-
+      {{ _http | regex_findall('\blimit_(?:req|conn)_zone\s+\S+\s+zone=([A-Za-z0-9_]+):')
+         | unique }}
+    _missing: "{{ _applied | difference(_declared) }}"
+  ansible.builtin.assert:
+    that: _missing | length == 0
+    quiet: true
+    fail_msg: >-
+      The WAF server template ({{ carlos_conf_dir }}/waf/default.conf.template,
+      or the shipped copy this play would install there) applies
+      the zone(s) {{ _missing | join(', ') }}, but neither nginx-limits.conf
+      nor nginx-headers.conf declares them. nginx would refuse the whole config at the next
+      WAF start and take the HTTPS front door down, so the play stops here
+      with nothing changed. Copy the matching limit_req_zone /
+      limit_conn_zone line(s) from conf/waf/nginx-limits.conf in the repo into
+      {{ carlos_conf_dir }}/waf/nginx-limits.conf (or remove that file to take
+      the shipped one), then re-run the play.
