@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 CARLOS Contributors
+# Front-door throttling / local-IP posture of an INSTALLED carlos.properties
+# (operator-owned file, ADVISORY only). Imported by instance.yml after it has
+# probed the file into _carlos_props_stat / _carlos_props_body.
+#
+# carlos.properties renders once (force: false), so an install rendered from
+# the template before the F-18/F-20 change still carries its
+# WAF_RATE_LIMIT_ENABLED=false / WAF_RATE_LIMIT_MODE=detect and
+# login_local_ip=192.168 — and an explicit line in this override file beats
+# the WAR's (now enforcing, empty) defaults, so the in-app limiter stays off
+# and the PIN/lockout exemption stays on after an upgrade. Same contract as
+# the security-conf drift check: say so loudly, never rewrite an operator's
+# line.
+---
+- name: Assess the installed carlos.properties' rate-limit / local-IP posture
+  # set_fact under no_log: the expression reads the whole file, db password
+  # included, and must never be echoed by a failure or -vvv. Only the
+  # findings (fixed strings) leave this task.
+  ansible.builtin.set_fact:
+    _carlos_rate_posture: >-
+      {{ ([] if not (carlos_rate_limit_enabled | bool)
+              or _props is not search('(?m)^[ \t]*WAF_RATE_LIMIT_ENABLED[ \t]*[=:][ \t]*false[ \t]*$')
+          else ['sets WAF_RATE_LIMIT_ENABLED=false (in-app limiter off)'])
+         + ([] if not (carlos_rate_limit_enabled | bool) or carlos_rate_limit_mode == 'detect'
+              or _props is not search('(?m)^[ \t]*WAF_RATE_LIMIT_MODE[ \t]*[=:][ \t]*detect[ \t]*$')
+          else ['sets WAF_RATE_LIMIT_MODE=detect (log only, never 429)'])
+         + ([] if _props is not search('(?m)^[ \t]*login_local_ip[ \t]*[=:][ \t]*\S')
+          else ['sets a non-empty login_local_ip']) }}
+  vars:
+    # A skipped slurp (no file yet: --check on a fresh host) reads as empty,
+    # so the fact is always (re)set and never carries a stale finding. The
+    # limiter findings are skipped when the role itself asks for the limiter
+    # off / log-only (carlos_rate_limit_enabled / carlos_rate_limit_mode).
+    _props: "{{ _carlos_props_body.content | default('') | b64decode }}"
+  no_log: true
+  # [ \t], never \s: \s also matches the newline, so `login_local_ip=` on
+  # one line would "find" the first character of the next.
+
+- name: Warn when the installed carlos.properties disables the in-app limiter or sets login_local_ip
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: {{ carlos_conf_dir }}/carlos/carlos.properties
+      {{ _carlos_rate_posture | join('; ') }}. This file is operator-owned
+      (rendered once), so the current template's values — rate limiting
+      enabled in enforce mode at the WAR's tiers, login_local_ip empty — did
+      NOT reach it. Behind this WAF every client can arrive from one shared
+      10.x gateway address (README "Front-door throttling"), so a
+      login_local_ip prefix either matches nobody or treats everyone as
+      local (no brute-force lockout, the account's local PIN rule). Merge
+      the "Rate Limiting" block and the login_local_ip line from
+      ansible/roles/carlos_podman/templates/carlos.properties.j2, then play.
+  when: _carlos_rate_posture | default([]) | length > 0

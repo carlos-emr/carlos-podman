@@ -437,6 +437,40 @@ elif ! grep -q "placeholder 'emr.example.ca'" "$WORK/acmehost-run.log"; then
     fail=1
 fi
 
+echo "==> config safety asserts: front-door aliases and rate-limit mode"
+# carlos_waf_server_aliases lands verbatim on the WAF's nginx server_name line
+# (through CARLOS_SERVER_ALIASES), so anything but a plain name must refuse
+# before it can inject nginx syntax; RateLimitFilter silently treats an
+# unknown mode as log-only, so a typo must refuse rather than unthrottle.
+for leg in alias mode; do
+    if [[ "$leg" == alias ]]; then
+        bad='"carlos_waf_server_aliases": ["emr.example.ca; return 200"]'
+        want="nothing else is valid on an nginx server_name line"
+    else
+        bad='"carlos_rate_limit_mode": "enforcing"'
+        want="must be enforce"
+    fi
+    cat > "$WORK/fd-$leg-vars.json" <<OVR
+{
+  "carlos_emr_home": "$WORK/check-prefix/emr",
+  "carlos_db_root_password": "test-root-pw",
+  "carlos_encryption_secret_key": "dGVzdC1lbmNyeXB0aW9uLWtleS0zMi1ieXRlcy1iNjQhIQ==",
+  $bad,
+  "ansible_python_interpreter": "$(command -v python3)"
+}
+OVR
+    if PATH="$ROOT/tests/stubs:$PATH" ANSIBLE_ROLES_PATH="$ROOT/ansible/roles" \
+            ansible-playbook -i "$badprov_inv" -e "@$WORK/fd-$leg-vars.json" \
+            --check "$PLAY" > "$WORK/fd-$leg-run.log" 2>&1; then
+        echo "FAIL: a bad front-door $leg value was NOT refused"
+        fail=1
+    elif ! grep -q "$want" "$WORK/fd-$leg-run.log"; then
+        echo "FAIL: playbook failed but not on the front-door $leg assert"
+        tail -20 "$WORK/fd-$leg-run.log"
+        fail=1
+    fi
+done
+
 echo "==> config safety asserts: obs credential rejects curl/TOML-hostile chars (M8)"
 # An obs password with a double quote silently corrupted the TOML/curl config
 # it renders into; the playbook must refuse it before host mutation.
@@ -1016,6 +1050,152 @@ if ! grep -q 'zeroDateTimeBehavior=convertToNull&' "$WORK/pin-knobs/carlos.prope
     echo "FAIL: carlos_jdbc_zero_date=convertToNull did not reach the JDBC URL"
     fail=1
 fi
+
+echo "==> front door: in-app limiter enforcing, no local-IP prefix, WAF files wired (F-18/F-20)"
+# The rendered override file must carry the WAR's enforcing posture — an
+# explicit line here beats the WAR default — and no login_local_ip prefix or
+# application-level proxy trust (Tomcat's RemoteIpValve is the one trust point).
+for want in '^WAF_RATE_LIMIT_ENABLED=true$' '^WAF_RATE_LIMIT_MODE=enforce$' \
+            '^WAF_RATE_LIMIT_DEFAULT_REQUESTS=3000$' '^login_local_ip=$' \
+            '^WAF_TRUSTED_PROXY_IPS=$' '^WAF_TRUSTED_PROXY_CIDRS=$'; do
+    if ! grep -qE "$want" "$WORK/pin-fresh/carlos.properties"; then
+        echo "FAIL: the default carlos.properties lacks $want"
+        fail=1
+    fi
+done
+pin_render "$WORK/pin-detect" "$WORK/pin-detect/emr" \
+    -e carlos_rate_limit_mode=detect -e carlos_rate_limit_enabled=false
+if ! grep -q '^WAF_RATE_LIMIT_MODE=detect$' "$WORK/pin-detect/carlos.properties" || \
+   ! grep -q '^WAF_RATE_LIMIT_ENABLED=false$' "$WORK/pin-detect/carlos.properties"; then
+    echo "FAIL: carlos_rate_limit_mode/enabled did not reach carlos.properties"
+    fail=1
+fi
+mkdir -p "$WORK/render-alias"
+overrides "$WORK/render-alias" true
+ANSIBLE_ROLES_PATH="$ROOT/ansible/roles" \
+    ansible-playbook -i localhost, -e "@$WORK/overrides.json" \
+    -e '{"carlos_bind_ip": "0.0.0.0", "carlos_waf_server_aliases": ["emr2.example.ca", "emr.example.ca"]}' \
+    "$WORK/plays/render.yml" > /dev/null
+if ! python3 - "$WORK/render-on/carlos-waf.yaml" "$WORK/render-alias/carlos-waf.yaml" <<'PY'
+import sys, yaml
+fail = 0
+def waf(path):
+    pod = next(d for d in yaml.safe_load_all(open(path)) if d)
+    return next(c for c in pod["spec"]["containers"] if c["name"] == "waf")
+c = waf(sys.argv[1])
+env = {e["name"]: str(e["value"]) for e in c["env"]}
+mounts = {m["mountPath"]: m.get("subPath") for m in c["volumeMounts"]}
+expect = {
+    "CARLOS_SERVER_ALIASES": "127.0.0.1",  # BIND_IP is the cert's IP SAN
+    "MODSEC_REQ_BODY_NOFILES_LIMIT": "16777216",
+}
+for k, v in expect.items():
+    if env.get(k) != v:
+        print(f"FAIL: waf env {k}={env.get(k)!r}, want {v!r}"); fail = 1
+if "text/plain" in env.get("ALLOWED_REQUEST_CONTENT_TYPE", "text/plain"):
+    print("FAIL: ALLOWED_REQUEST_CONTENT_TYPE unset or admits text/plain"); fail = 1
+for path, sub in (("/etc/nginx/templates/conf.d/default.conf.template", "default.conf.template"),
+                  ("/etc/nginx/conf.d/nginx-limits.conf", "nginx-limits.conf")):
+    if mounts.get(path) != sub:
+        print(f"FAIL: waf does not mount {sub} at {path}"); fail = 1
+# 0.0.0.0 is not a name anyone browses to; SERVER_NAME is never repeated.
+alias_env = {e["name"]: str(e["value"]) for e in waf(sys.argv[2])["env"]}
+if alias_env.get("CARLOS_SERVER_ALIASES") != "emr2.example.ca":
+    print(f"FAIL: aliases render {alias_env.get('CARLOS_SERVER_ALIASES')!r}, want 'emr2.example.ca'")
+    fail = 1
+sys.exit(fail)
+PY
+then
+    fail=1
+fi
+
+echo "==> upgrade advisory: a pre-F-18 carlos.properties is flagged, never rewritten"
+# carlos.properties renders once; an install from the old template keeps
+# WAF_RATE_LIMIT_ENABLED=false / MODE=detect / login_local_ip=192.168, and
+# those explicit lines beat the WAR's enforcing defaults. The REAL advisory
+# tasks (tasks/properties_posture.yml, imported by instance.yml after its
+# probe) run here against such a file: they must name each finding, must not
+# echo the file (it holds the db password), and must leave it alone. The full
+# role cannot drive this: a pre-created conf tree trips check mode's owner
+# lookups for the throwaway service user.
+posture_play="$WORK/plays/posture.yml"
+cat > "$posture_play" <<'YML'
+- hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - "{{ playbook_dir }}/../roles/carlos_podman/defaults/main.yml"
+    - "{{ playbook_dir }}/../roles/carlos_podman/vars/main.yml"
+  tasks:
+    # lockstep with tasks/instance.yml (the encryption-key migration probe)
+    - name: Probe the installed carlos.properties
+      ansible.builtin.stat:
+        path: "{{ carlos_conf_dir }}/carlos/carlos.properties"
+      register: _carlos_props_stat
+    - name: Read the installed carlos.properties
+      ansible.builtin.slurp:
+        src: "{{ carlos_conf_dir }}/carlos/carlos.properties"
+      register: _carlos_props_body
+      no_log: true
+      when: _carlos_props_stat.stat.exists | default(false)
+    - name: The role's own advisory tasks
+      ansible.builtin.import_tasks: ../roles/carlos_podman/tasks/properties_posture.yml
+YML
+posture_run() {  # posture_run <emr_home> <log> [extra -e args...]
+    local home="$1" log="$2"; shift 2
+    ANSIBLE_ROLES_PATH="$ROOT/ansible/roles" \
+        ansible-playbook -i localhost, -e "carlos_emr_home=$home" "$@" "$posture_play" > "$log" 2>&1
+}
+stale_props="$WORK/posture-stale/container/conf/carlos/carlos.properties"
+mkdir -p "$WORK/posture-stale/container/conf/carlos"
+cat > "$stale_props" <<'PROPS'
+db_password=stale-secret-must-not-print
+login_local_ip=192.168
+WAF_RATE_LIMIT_ENABLED=false
+WAF_RATE_LIMIT_MODE=detect
+PROPS
+stale_sum="$(sha256sum < "$stale_props")"
+if ! posture_run "$WORK/posture-stale" "$WORK/posture-stale.log"; then
+    echo "FAIL: the posture advisory aborted on a pre-F-18 carlos.properties"
+    tail -20 "$WORK/posture-stale.log"
+    fail=1
+fi
+for want in "WAF_RATE_LIMIT_ENABLED=false (in-app limiter off)" \
+            "WAF_RATE_LIMIT_MODE=detect (log only, never 429)" \
+            "sets a non-empty login_local_ip"; do
+    if ! grep -qF "$want" "$WORK/posture-stale.log"; then
+        echo "FAIL: the stale-posture advisory did not report: $want"
+        fail=1
+    fi
+done
+if grep -q "stale-secret-must-not-print" "$WORK/posture-stale.log"; then
+    echo "FAIL: the posture advisory echoed carlos.properties content (db password)"
+    fail=1
+fi
+if [[ "$(sha256sum < "$stale_props")" != "$stale_sum" ]]; then
+    echo "FAIL: the posture advisory modified the operator-owned carlos.properties"
+    fail=1
+fi
+# An operator who turned the limiter off ON PURPOSE (role knob) is not nagged
+# about it; the login_local_ip finding stands regardless.
+posture_run "$WORK/posture-stale" "$WORK/posture-optout.log" \
+    -e carlos_rate_limit_enabled=false || fail=1
+if grep -qF "in-app limiter off" "$WORK/posture-optout.log" || \
+   ! grep -qF "sets a non-empty login_local_ip" "$WORK/posture-optout.log"; then
+    echo "FAIL: the posture advisory ignored carlos_rate_limit_enabled=false"
+    fail=1
+fi
+# Silent on a file rendered from the current template, and on a fresh host.
+mkdir -p "$WORK/posture-current/container/conf/carlos" "$WORK/posture-none"
+pin_render "$WORK/posture-render" "$WORK/posture-render/emr"
+cp "$WORK/posture-render/carlos.properties" "$WORK/posture-current/container/conf/carlos/"
+for home in posture-current posture-none; do
+    posture_run "$WORK/$home" "$WORK/$home.log" || fail=1
+    if grep -qF "WARNING:" "$WORK/$home.log"; then
+        echo "FAIL: the posture advisory fired on $home"
+        fail=1
+    fi
+done
 
 echo "==> vmalert rules: aggregated ingestion alert + memory/load coverage"
 # LogIngestionStalled must aggregate: VictoriaLogs exports the counter per

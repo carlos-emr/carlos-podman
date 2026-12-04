@@ -502,7 +502,18 @@ BC_MSP_OPTOUT_PROVIDER_NUMBER=
 ### insert description here 
 ### ——————————————————————————————————————————————————————————————————————————————————————————————————————————————————— ###
 ### Login info
-login_local_ip=192.168
+# login_local_ip: comma-separated address PREFIXES treated as "local" — a login
+# from a matching address is never tracked or blocked by the brute-force
+# lockout, and gets the account's LOCAL PIN rule instead of its remote one
+# (usually: no PIN). EMPTY on purpose (F-20; the WAR default is empty too).
+# The old 192.168 matched every home router, VPN and guest Wi-Fi in that
+# range, and behind this WAF the address CARLOS compares is not even the
+# clinic's: under the rootless engine every client arrives as the edge
+# network's 10.x gateway (see README "Front-door throttling"), so a prefix
+# that matched it (10, 10.89) would exempt the entire internet. Set a prefix
+# only on a deployment whose front door preserves client addresses, and only
+# one that no outside network can come from.
+login_local_ip=
 login_max_failed_times=10
 login_max_duration=10
 ### Password strength policy
@@ -1206,21 +1217,56 @@ referral_no.pattern=^[a-zA-Z0-9]*$
 # ---------------------------------------------------------------------------
 # Rate Limiting (NIST SP 800-53 SC-5 / OWASP CRS 912xxx)
 # ---------------------------------------------------------------------------
-# Dev default is off. Set to true and use WAF_RATE_LIMIT_MODE=enforce when validating blocking
-# behavior locally; detect mode logs only and does not protect the endpoint.
-WAF_RATE_LIMIT_ENABLED=false
+# CARLOS's RateLimitFilter, ON and ENFORCING (F-18). Every value below matches
+# the WAR's own src/main/resources/carlos.properties default; keep them in step
+# when that file changes. The WAF in front adds its own per-address throttles
+# on the credential and API routes (conf/waf/nginx-limits.conf); this is the
+# second, in-application layer behind them. Toggle with the role variables
+# carlos_rate_limit_enabled / carlos_rate_limit_mode ("detect" logs only).
+#
+# WHOSE ADDRESS IS COUNTED: request.getRemoteAddr(), which Tomcat's
+# RemoteIpValve (conf/tomcat/server.xml) has already replaced with the single
+# X-Forwarded-For value the WAF SETS to the address it saw — the WAF never
+# forwards a client-supplied X-Forwarded-For, and the valve trusts the header
+# only from the pod network (10/8). The valve consumes the header before any
+# filter runs, so XforwardHeaderFilter has nothing left to resolve and
+# WAF_TRUSTED_PROXY_IPS / WAF_TRUSTED_PROXY_CIDRS stay EMPTY: one trust point
+# to keep in step with the edge network, not two.
+# Under the ROOTLESS engine the WAF sees one edge-network address for EVERY
+# client: rootlessport, podman's default port forwarder through 6.1, rewrites
+# the source. So each counter below is shared by the whole clinic AND anyone
+# on the internet who can reach the front door — the same position as a
+# clinic behind one NAT, which is what the WAR's values are sized for, but an
+# outsider who exhausts a tier (31 /login POSTs a minute) also 429s the
+# clinic's logins until the window turns over. README "Front-door
+# throttling" covers the experimental pasta forwarder (podman 6.0 and later)
+# that restores real client addresses.
+WAF_TRUSTED_PROXY_IPS=
+WAF_TRUSTED_PROXY_CIDRS=
+
+WAF_RATE_LIMIT_ENABLED={{ carlos_rate_limit_enabled | bool | ternary('true', 'false') }}
 
 # Mode: "enforce" (block with 429) or "detect" (log only, don't block)
-WAF_RATE_LIMIT_MODE=detect
+WAF_RATE_LIMIT_MODE={{ carlos_rate_limit_mode }}
 
-# Global default: applies to all paths not matched by a path-specific rule
-WAF_RATE_LIMIT_DEFAULT_REQUESTS=100
+# Global default: every path not matched by a tier, static assets included. A
+# flood backstop sized for a clinic whose staff share one address (an EMR
+# page pulls dozens of scripts, styles and images), not a per-user limit.
+WAF_RATE_LIMIT_DEFAULT_REQUESTS=3000
 WAF_RATE_LIMIT_DEFAULT_WINDOW_SECONDS=60
 
-# Path-specific rate tiers (comma-separated, format: path=requests/windowSeconds)
-WAF_RATE_LIMIT_PATHS=/login=10/60,/mfa/=10/60,/forcepasswordreset=5/60,/forcepasswordresetSubmit=5/60,/lab/CMLlabUpload=30/60,/lab/newLabUpload=30/60,/ws/=200/60
+# Path-specific rate tiers (comma-separated, format: path=requests/windowSeconds),
+# matched on the container-decoded path. Paths ending in "/" are prefixes.
+#   /login, /mfa/, /ws/LoginService — 30/60s (password and MFA-code guessing)
+#   /forcepasswordreset[Submit]     — 10/60s (forced reset)
+#   /ws/oauth/                      — 60/60s (OAuth 1.0a token legs)
+#   /lab/CMLlabUpload, /lab/newLabUpload — 30/60s (lab integrations)
+#   /ws/                            — 1200/60s (REST and SOAP API traffic)
+WAF_RATE_LIMIT_PATHS=/login=30/60,/mfa/=30/60,/forcepasswordreset=10/60,/forcepasswordresetSubmit=10/60,/ws/LoginService=30/60,/ws/oauth/=60/60,/lab/CMLlabUpload=30/60,/lab/newLabUpload=30/60,/ws/=1200/60
 
-# IPs exempt from rate limiting (comma-separated)
+# IPs exempt from rate limiting (comma-separated). Loopback only: the in-pod
+# probes. The WAF reaches Tomcat over the edge network (8443), never loopback,
+# so no outside request is exempt.
 WAF_RATE_LIMIT_EXEMPT_IPS=127.0.0.1,::1,0:0:0:0:0:0:0:1
 
 # Stale counter eviction interval in seconds (memory management)

@@ -41,12 +41,15 @@
          cross-pod hop uses the TLS connector below. maxPostSize/
          maxSwallowSize sized for document and lab uploads (50 MB), matching
          upstream. server= replaces the default Apache-Coyote/1.1 banner —
-         clients only ever see nginx's own header. -->
+         clients only ever see nginx's own header.
+         rejectSuspiciousURIs: see the TLS connector below; set on both so
+         the two front doors into the same webapp parse paths identically. -->
     <Connector port="8080" protocol="HTTP/1.1"
                address="127.0.0.1"
                connectionTimeout="20000"
                maxPostSize="52428800"
                maxSwallowSize="52428800"
+               rejectSuspiciousURIs="true"
                server="CARLOS"
                redirectPort="8443"/>
 
@@ -68,12 +71,28 @@
          trusted-certificate hook, and the cert is regenerated per start);
          upstream AUTHENTICATION still rests on the edge network's membership
          boundary, as before. This hop upgrade is about passive-capture
-         resistance, not upstream authn. -->
+         resistance, not upstream authn.
+         rejectSuspiciousURIs="true" (Tomcat 11 Connector attribute, default
+         false; CoyoteAdapter.checkSuspiciousURIs) answers 400 to the URI
+         shapes the Servlet 6.1 specification calls suspicious, checked on the
+         RAW request URI before path parameters are stripped: an empty
+         non-final segment carrying a path parameter (/carlos/;x/login), a
+         dot segment carrying one (/.;x/, /..;x/), a dot segment spelled with
+         %2e, and a %-encoded control character or %2F in any segment. Each is
+         a path that nginx and Tomcat normalise differently, so it can miss
+         the WAF's per-route throttles and refusals (conf/waf/
+         default.conf.template) yet still reach the route here; nginx refuses
+         the path-parameter shapes too, and this closes them on Tomcat's side
+         whatever proxy sits in front. No CARLOS URL takes any of these
+         shapes. No relaxedPathChars/relaxedQueryChars are set on either
+         connector: Tomcat's strict defaults reject raw " < > ` and the like
+         in the request line. -->
     <Connector port="8443" protocol="org.apache.coyote.http11.Http11NioProtocol"
                SSLEnabled="true" scheme="https" secure="true"
                connectionTimeout="20000"
                maxPostSize="52428800"
                maxSwallowSize="52428800"
+               rejectSuspiciousURIs="true"
                server="CARLOS">
       <SSLHostConfig protocols="TLSv1.2+TLSv1.3">
         <Certificate certificateKeystoreFile="/run/tomcat-tls/keystore.p12"
@@ -101,11 +120,28 @@
              on a 192.168/172.16 LAN could inject a spoofed X-Forwarded-For and
              have it recorded as the PHI-access source IP (its own real IP would
              be skipped as "internal"). Narrowing to 10/8 (where only the pod
-             network lives) drops that vector. Residual: a client whose real
-             address is itself in 10/8 could still spoof; a host with custom
-             netavark default_subnet_pools OUTSIDE 10/8 must widen this regex to
-             match its edge-network subnet (or the valve stops trusting the WAF
-             — see the LOGIN DEPENDENCY below).
+             network lives) drops that vector. The WAF also SETS
+             X-Forwarded-For to the one address nginx saw rather than
+             appending to whatever the client sent (conf/waf/
+             default.conf.template), so the header this valve reads holds a
+             single WAF-written value and there is nothing client-supplied
+             left to the left of it to land on. (With the appended form the
+             residual was real: under the rootless engine the address nginx
+             sees is itself a 10.x gateway, which this valve skipped, taking
+             the client's forged value as the request's address.) The valve
+             consumes the header, so CARLOS's own XforwardHeaderFilter finds
+             none and WAF_TRUSTED_PROXY_IPS/CIDRS stay empty in
+             carlos.properties: this valve is the one trust point.
+             UNDER THE ROOTLESS ENGINE that single value is the edge
+             network's gateway for EVERY client — rootlessport, podman's
+             default port forwarder through 6.1, rewrites the source of
+             published-port connections — so the audit log, the login lockout
+             and RateLimitFilter see one shared address; see the README
+             "Front-door throttling" for the experimental pasta forwarder
+             (podman 6.0 and later) that keeps client addresses.
+             A host with custom netavark default_subnet_pools OUTSIDE 10/8
+             must widen this regex to match its edge-network subnet (or the
+             valve stops trusting the WAF — see the LOGIN DEPENDENCY below).
              Safe because neither connector is published on a host interface
              (:8080 is loopback-pinned; :8443 is pod-network-only) — the only
              peers that can connect are pod-network members (waf, obs-pod

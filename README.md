@@ -178,6 +178,7 @@ Files:
   - [Rootless engine](#rootless-engine)
   - [Least-privilege DB accounts](#least-privilege-db-accounts)
 - [WAF/DB network isolation](#wafdb-network-isolation)
+- [Front-door throttling](#front-door-throttling)
 - [The observability pod is optional](#the-observability-pod-is-optional)
 - [DrugRef](#drugref)
 - [Logs & metrics](#logs--metrics)
@@ -1209,18 +1210,166 @@ prints an advisory when the line is missing, and `carlos-ctl check` probes
 the boundary live from inside the waf container.
 
 The login/session regression the old deferral warned about is handled in
-`conf/tomcat/server.xml`: `RemoteIpValve` no longer pins
-`internalProxies="127\.0\.0\.1"` — the attribute is omitted, which selects
-Tomcat's default internal-proxy set (loopback + RFC1918 + CGNAT + link-local)
-and therefore matches the WAF's dynamically-assigned pod-subnet address. That
-trust is safe because neither Tomcat connector is published on a host
-interface (`:8080` is loopback-pinned, `:8443` is pod-network-only) — the
-only peers that can connect are pod-network members, all inside the trust
-boundary. **Verify a live login after deploying this topology** (Secure
-cookie present, redirects stay `https://`) — `carlos-ctl check` proves the
-network paths (`waf → app:8443` reachable, `waf → app:8080` plaintext
-refused, `waf → app:3306` refused, `waf → obs:9428` refused) and the front
-door end to end, but cannot exercise the cookie flow.
+`conf/tomcat/server.xml`: `RemoteIpValve` trusts `X-Forwarded-*` from
+`internalProxies="10\.\d{1,3}\.\d{1,3}\.\d{1,3}"`, the netavark default pool
+the WAF's dynamically-assigned pod-subnet address comes from. It is pinned to
+10/8 rather than Tomcat's default set, which also trusts the 192.168/16 and
+172.16/12 ranges real LAN clients sit on. The trust is safe because neither
+Tomcat connector is published on a host interface (`:8080` is
+loopback-pinned, `:8443` is pod-network-only), so the only peers that can
+connect are pod-network members inside the trust boundary. The WAF sets
+`X-Forwarded-For` to the address it saw rather than appending to the
+client's value (see [Front-door throttling](#front-door-throttling)). A host
+whose netavark `default_subnet_pools` lie outside 10/8 must widen the regex.
+
+**Verify a live login after deploying this topology** (Secure cookie
+present, redirects stay `https://`). `carlos-ctl check` proves the network
+paths (`waf → app:8443` reachable, `waf → app:8080` plaintext refused,
+`waf → app:3306` refused, `waf → obs:9428` refused) and the front door end to
+end, but cannot exercise the cookie flow.
+
+## Front-door throttling
+
+Two layers throttle the routes an attacker can use without an account.
+Neither throttles the clinical application itself, a chatty AJAX UI that a
+whole clinic reaches from one address.
+
+**At the WAF (nginx).** `conf/waf/nginx-limits.conf` declares per-address
+`limit_req`/`limit_conn` zones, and `conf/waf/default.conf.template` applies
+them. The template is mounted over the CRS image's own server template, which
+is the image's documented customization point; every other image template and
+entrypoint step runs as shipped. Zone names, rates and routes match the Debian
+package's nginx site:
+
+| Zone | Routes under `/carlos` (any case, with or without `;` path parameters) | Rate, burst | Connections per address |
+|---|---|---|---|
+| `carlos_login` | `/login`, `/forcepasswordreset*`, `/mfa/loginMfa` | 10 r/s, 20 | 12 |
+| `carlos_wsauth` | `/ws/LoginService`, `/ws/oauth/initiate`, `/ws/oauth/token` | 10 r/s, 20 | 12 |
+| `carlos_wsapi` | `/ws/services/…`, `/ws/oauth/authorize` | 20 r/s, 40 | — |
+| `carlos_wsrest` | `/ws/rs/…` (the session REST API the UI itself calls) | 50 r/s, 100 | — |
+| `carlos_wssoap` | every other `/ws/…` SOAP service | 20 r/s, 40 | — |
+
+Excess requests get **429** (logged to the `waf-error` stream), not nginx's
+default 503. Everything else has no edge limit. The same template also
+refuses, at the edge:
+
+- `/carlos/monitoring` (JavaMelody) and `/carlos/ws/SystemInfoService`: 404.
+  Current WARs answer JavaMelody only to in-pod loopback callers anyway.
+  Older WARs served it behind BASIC auth with GC, heap-dump and
+  session-kill actions.
+- A path segment that nginx and Tomcat resolve differently (`/.;x/`,
+  `/..;x/`, `/;x/`): 400. Such a path would otherwise miss every throttled
+  location yet still reach the route in Tomcat. Tomcat's
+  `rejectSuspiciousURIs`, now set on both connectors in
+  `conf/tomcat/server.xml`, refuses the same shapes on its side, plus `%2e`
+  dot segments and encoded control characters or `/`.
+- Any `Host` other than `carlos_server_name`, `carlos_bind_ip` or an entry
+  in `carlos_waf_server_aliases`: the catch-all default server closes the
+  connection without answering (444).
+
+There is no HTTP-to-HTTPS redirect. Port 80 is not served; in acme mode
+certbot borrows it only while a renewal runs.
+
+**In the application.** CARLOS's `RateLimitFilter` is on and enforcing
+(`carlos_rate_limit_enabled`, `carlos_rate_limit_mode`), with the WAR's own
+tiers, each counted per address over a fixed 60-second window:
+
+- 3000 requests overall, static assets included;
+- 30 to `/login`, `/mfa/…` and `/ws/LoginService`;
+- 10 to `/forcepasswordreset` and to `/forcepasswordresetSubmit`;
+- 60 to `/ws/oauth/…`, and 30 to each lab upload route;
+- 1200 to the rest of `/ws/…`.
+
+Excess requests get 429 with `Retry-After`. `login_local_ip` is now empty.
+It lists the address prefixes CARLOS treats as on the clinic network: never
+locked out after failed logins, and given each account's local PIN rule rather
+than its remote one.
+
+**Whose address is counted.** nginx sets `X-Forwarded-For` to the TCP peer it
+saw. A client's own `X-Forwarded-For` or `X-Real-IP` is discarded, never
+appended to. Tomcat's `RemoteIpValve` trusts that header only from the pod
+network (10/8), and turns the single value into the request's address before
+any CARLOS filter runs. So the rate limiters, the login lockout,
+`login_local_ip` and the PHI-access audit trail all see the address nginx saw,
+and nothing a client can forge.
+
+Before this change the header was appended to. Under the rootless engine the
+address nginx sees is itself a 10.x address, so the valve skipped it and
+recorded whatever the client had put in the header. Combined with the old
+`login_local_ip=192.168`, any client could claim to be local.
+
+`WAF_TRUSTED_PROXY_IPS`/`CIDRS` stay empty, so the valve is the one trust
+point. `tests/unit/test_waf_conf.py` pins each link of this chain.
+
+**The rootless caveat: one shared address.** The WAF publishes its port
+through podman's `rootlessport` forwarder. Because the edge network is a
+user-defined network, `rootlessport` replaces every client's source address
+with one from the rootless network namespace. That is documented behaviour
+through podman 5.x, and podman 6.0 and 6.1 keep it by default.
+
+nginx therefore sees **one address for every client**, clinic and internet
+alike, and every budget above is shared:
+
+- **Normal use** stays inside the budgets, which are sized for a whole clinic
+  behind one NAT. A busy shift start can still reach the in-app `/login`
+  tier: 30 login requests a minute across the whole clinic. Heavy REST use
+  from many browsers can approach the `/ws/` tier, which averages 20 requests
+  a second.
+- **A flood locks the clinic out.** Anyone who can reach the front door and
+  floods a throttled route blocks that route for the clinic too. At the WAF
+  the block lasts as long as the flood; in the application it lasts until
+  the 60-second window turns over. This matters most on an internet-exposed
+  front door. An EMR reachable only from the clinic LAN or VPN largely
+  avoids it.
+- **The logs record the shared address**, not the client's. This applies to
+  the WAF access log, Tomcat's access log and the audit trail (risk register
+  row 17).
+
+If clinic staff hit a tier, you have two options:
+
+- **Raise the tier.** Edit the `WAF_RATE_LIMIT_*` lines of the installed
+  `carlos.properties` (operator-owned), then `carlos-ctl play`.
+- **Switch the in-app limiter to log-only.** Set
+  `carlos_rate_limit_mode: detect`. The in-app 429s become log lines, and the
+  WAF zones stay on.
+
+**Getting real client addresses back.** podman 6.0 added an experimental
+forwarder that keeps the client's address. To use it, set this in the
+rootless service user's `~/.config/containers/containers.conf`:
+
+```ini
+[network]
+rootless_port_forwarder = "pasta"
+```
+
+It needs a passt build that ships `pesto` (passt 2026-05-07 or later).
+Nothing in the WAF, Tomcat or CARLOS changes: the per-address zones and tiers
+simply become per client.
+
+The forwarder is experimental upstream and untested here. After enabling it:
+
+1. Take the instance down and up again (`carlos-ctl down`, then
+   `carlos-ctl play`).
+2. Confirm that `waf-access` lines show real client addresses.
+3. Confirm that a live login still works.
+
+podman's development branch also documents `rootlessport` itself keeping
+remote TCP client addresses when nft or iptables is present. As of 2026-12
+no released podman does this.
+
+**Request bodies and CRS exclusions.** These settings follow the Debian
+package:
+
+- **Body size.** `MODSEC_REQ_BODY_NOFILES_LIMIT` is 16 MB. The image default
+  of 128 KB, with Reject, returned 413 for an eForm with signature images or
+  a long letter.
+- **Content types.** The accepted types are pinned to form-encoded,
+  multipart/form-data, XML, SOAP and JSON. `text/plain` is deliberately
+  refused: ModSecurity has no body parser for it, so the CRS argument rules
+  would inspect nothing in such a body, and nothing in CARLOS posts it.
+- **CRS exclusions.** `RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf` exempts
+  `ARGS:CSRF-TOKEN` and the exact `JSESSIONID` cookie from the SQLi/XSS rule
+  groups.
 
 ## The observability pod is optional
 
@@ -1613,6 +1762,7 @@ can find every accepted risk and every knob that changes it in one place.
 | 14 | **Maven dependency cache** (`--mount=type=cache`) survives `podman build --no-cache` — a dependency fetched in a prior build is reused without re-verification. For a fully pristine audited release, wipe the build cache volume first (`podman system prune --build-cache`, service user) so the dependency-lock check resolves a fresh tree | Containerfile comments; build docs | wipe the cache before a release build |
 | 15 | **`tini`/`unzip` install unpinned** inside the digest-pinned base (same-distro-snapshot versions vary as the repo moves) and the images build with `-DskipTests` (upstream CI is the test authority; the post-build smoke + `rebuild` readiness gate the deploy path) | Containerfile comments | accepted — the digest-pinned base bounds the drift |
 | 16 | **Manual `mariadb-hot` physical snapshots are never reaped** — retention is the operator's (the disk monitor and the reclaim order below are the backstop) | Native MariaDB physical backups section; disk-reclaim order | delete analysed snapshots by hand |
+| 17 | **Client addresses are not preserved** under the rootless engine (podman `rootlessport`): the WAF, Tomcat and the audit trail record one shared edge-network address for every client, and every per-address throttle (nginx zones, the in-app rate-limit tiers, the login lockout) is one budget shared by the whole clinic and anyone who can reach the front door. An outsider who floods a credential route also 429s the clinic's logins until the flood stops or the window turns over | [Front-door throttling](#front-door-throttling); `conf/waf/nginx-limits.conf` | keep the front door off the internet (LAN/VPN); podman ≥ 6.0 `rootless_port_forwarder = "pasta"` (experimental) restores client addresses; raise a tier in `carlos.properties` or set `carlos_rate_limit_mode: detect` |
 
 Review cadence suggestion: re-read this table (and re-run `carlos-ctl check`
 + `alert-test`) at every major upgrade and at least annually, and record the
@@ -2340,9 +2490,43 @@ Behavior changes an existing install should review before/after pulling:
   front-door blackhole), and the owning instance must admit each sibling's
   front door via `carlos_host_firewall_extra_allow` (list of {ip, port}
   pairs), or siblings' traffic hits the drop policy.
-- `login_local_ip=192.168` in carlos.properties treats any 192.168/16
-  client as "local" for login handling — inherited upstream; adjust to
-  your management subnet if it matters behind your WAF.
+- **Front-door throttling and the client address** (see
+  [Front-door throttling](#front-door-throttling)):
+  - **WAF files land automatically.** The new WAF files
+    (`conf/waf/default.conf.template`, `conf/waf/nginx-limits.conf`) and the
+    re-rendered WAF pod spec reach existing installs on the next play.
+  - **Four changes need merging by hand.** These files are operator-owned
+    and not overwritten:
+    - `rejectSuspiciousURIs` in `conf/tomcat/server.xml`;
+    - the CSRF-TOKEN/JSESSIONID exclusions in
+      `conf/waf/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf`;
+    - the `Rate Limiting` block of `carlos.properties`;
+    - the empty `login_local_ip` in `carlos.properties`.
+
+    The play prints a drift WARNING for the two conf files. For
+    `carlos.properties` it warns when the installed file still has
+    `WAF_RATE_LIMIT_ENABLED=false`, `WAF_RATE_LIMIT_MODE=detect` or a
+    non-empty `login_local_ip`.
+  - **Why `carlos.properties` matters.** The old template's explicit
+    `WAF_RATE_LIMIT_ENABLED=false` and `login_local_ip=192.168` override
+    the WAR's enforcing, empty defaults. Until you merge them, the in-app
+    limiter stays off. The nginx throttles apply either way.
+  - **The stale `login_local_ip=192.168`.** While every client arrives as
+    the 10.x gateway, it matches nobody. Once client addresses are
+    preserved, it would exempt real 192.168 clients. Before this change any
+    client could claim a 192.168 address through `X-Forwarded-For`, which
+    the WAF now overwrites.
+  - **Unknown hostnames are refused.** The front door now answers only
+    `carlos_server_name` and `carlos_bind_ip`. Add every other name
+    clinicians type to `carlos_waf_server_aliases`, or those requests are
+    closed (444). With `carlos_bind_ip: 0.0.0.0`, the host's own addresses
+    must also be listed there.
+  - **Request content types are pinned.** The WAF now accepts only
+    form-encoded, multipart/form-data, XML, SOAP and JSON bodies. The CRS
+    default's `multipart/related` and cloudevents types are refused; nothing
+    in CARLOS posts them.
+  - **Larger form bodies are accepted.** The image's 128 KB cap on
+    non-upload bodies is raised to 16 MB.
 
 ### Data-safety invariants
 
@@ -3185,7 +3369,9 @@ rendered knobs: `carlos_tz`, `carlos_log_verbosity`,
 tuning (`carlos_waf_image`, `carlos_waf_paranoia`,
 `carlos_waf_anomaly_inbound`, `carlos_waf_anomaly_outbound`,
 `carlos_waf_ssl_protocols`, `carlos_waf_ssl_ciphers`,
-`carlos_waf_audit_log_parts`).
+`carlos_waf_audit_log_parts`, `carlos_waf_server_aliases`), and the in-app
+rate limiter (`carlos_rate_limit_enabled`, `carlos_rate_limit_mode`; see
+[Front-door throttling](#front-door-throttling)).
 
 **WAF paranoia level (`carlos_waf_paranoia`, default 1).** CRS paranoia 1 is
 deliberate for an EMR: CARLOS is a form-heavy clinical app, and higher

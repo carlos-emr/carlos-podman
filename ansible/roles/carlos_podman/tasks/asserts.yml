@@ -166,6 +166,34 @@
       keys on this port; a bad value would drop your own SSH management plane.
   when: carlos_host_firewall_enabled | default(false) | bool
 
+- name: In-app rate limiter mode is one RateLimitFilter recognizes
+  # RateLimitFilter falls back to log-only 'detect' on any other value (with
+  # only a WARN in the Tomcat log), so a typo would silently turn the
+  # credential-route throttle off. Fail the playbook instead.
+  ansible.builtin.assert:
+    that: carlos_rate_limit_mode in ['enforce', 'detect']
+    fail_msg: >-
+      carlos_rate_limit_mode='{{ carlos_rate_limit_mode }}' — must be enforce
+      (answer 429) or detect (log only).
+
+- name: Front-door server aliases are plain host names or addresses
+  # Rendered verbatim into the WAF's nginx server_name line (via the
+  # CARLOS_SERVER_ALIASES environment variable), so anything beyond a host
+  # name or IP literal — a space, `;`, `{` — would inject nginx syntax or
+  # stop the WAF from starting.
+  ansible.builtin.assert:
+    that:
+      - carlos_waf_server_aliases is sequence
+      - carlos_waf_server_aliases is not string
+      - >-
+        carlos_waf_server_aliases | map('string')
+        | reject('match', '^(\\*\\.)?[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$|^\\[[0-9A-Fa-f:.]+\\]$')
+        | list | length == 0
+    fail_msg: >-
+      carlos_waf_server_aliases={{ carlos_waf_server_aliases }} — must be a
+      list of host names (optionally a leading `*.` wildcard) or IP addresses
+      (IPv6 in brackets); nothing else is valid on an nginx server_name line.
+
 - name: Billing province is one CARLOS implements (billregion renders from it)
   # carlos.properties' billregion drives provincial billing; ON and BC are
   # the provinces CARLOS implements (generic = no provincial billing). A

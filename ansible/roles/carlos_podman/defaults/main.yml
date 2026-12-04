@@ -166,6 +166,20 @@ carlos_waf_paranoia: 1
 # clinical workflow trips false positives.
 carlos_waf_anomaly_inbound: 5
 carlos_waf_anomaly_outbound: 4
+# Extra hostnames the front door answers to, besides carlos_server_name and
+# carlos_bind_ip (both always accepted). Every other Host header — scanners on
+# the bare IP of another interface, a DNS name you never configured, a forged
+# Host — gets the catch-all server's 444 (connection closed, no response).
+# Add a name here when clinicians reach the EMR by a second DNS name; the
+# certificate must cover it too. Plain names/addresses only (asserted).
+carlos_waf_server_aliases: []
+# CARLOS's in-app rate limiter (RateLimitFilter: WAF_RATE_LIMIT_* in
+# carlos.properties), on and enforcing like the WAR's own default. The tier
+# values follow the WAR and are not knobs here; see README "Front-door
+# throttling" for who shares a budget under the rootless engine before
+# turning this off or to 'detect' (log-only) during an incident.
+carlos_rate_limit_enabled: true
+carlos_rate_limit_mode: enforce
 # Host default-deny firewall (input policy drop + explicit allows). ON by
 # default: a PHI host should not depend on every operator remembering to add an
 # external firewall. When true the role renders a drop-policy input chain

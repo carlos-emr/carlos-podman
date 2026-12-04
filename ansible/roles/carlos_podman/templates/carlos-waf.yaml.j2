@@ -198,11 +198,23 @@ spec:
           value: "off"
         - name: SERVER_NAME
           value: "{{ carlos_server_name }}"
+        # The front door's other names, after SERVER_NAME on its server_name
+        # line (conf/waf/default.conf.template). Any Host not listed there
+        # lands on the catch-all default server and is closed with 444, so
+        # BIND_IP is listed (the self-signed certificate carries it as an IP
+        # SAN, and the monitor and admins reach https://<bind-ip>/), plus
+        # carlos_waf_server_aliases for further hostnames. Space-separated;
+        # the role asserts each alias is a plain name, so nothing here can
+        # inject nginx syntax.
+        - name: CARLOS_SERVER_ALIASES
+          value: "{{ ([carlos_bind_ip] if carlos_bind_ip != '0.0.0.0' else []) | union(carlos_waf_server_aliases) | difference([carlos_server_name]) | join(' ') }}"
         # Advertise the user-facing front-door port, not the internal 18080:
         # the proxy template sends X-Forwarded-Port to Tomcat, and the default
         # ($server_port) would leak the internal listener port into redirects
         # that inspect it. X-Forwarded-For/-Proto are sent by the template
-        # unconditionally — the RemoteIpValve login chain depends on -Proto.
+        # unconditionally — the RemoteIpValve login chain depends on -Proto,
+        # and X-Forwarded-For is SET to the address nginx saw (never appended
+        # to a client-supplied value; see conf/waf/default.conf.template).
         - name: NGINX_X_FORWARDED_PORT
           value: "{{ carlos_https_port }}"
         # Match Tomcat's maxPostSize (conf/tomcat/server.xml, 50 MB document
@@ -212,6 +224,26 @@ spec:
         # client_max_body_size is 0/unlimited in the image template.)
         - name: MODSEC_REQ_BODY_LIMIT
           value: "52428800"
+        # Bodies WITHOUT file parts (form posts, SOAP, JSON): 16 MB, Debian's
+        # SecRequestBodyNoFilesLimit. The image default is 128 KB with Reject,
+        # which 413s an eForm whose signature pads carry image data URIs, a
+        # long consultation letter, or a CDS/HRM XML posted inline. File parts
+        # of multipart uploads are bounded by MODSEC_REQ_BODY_LIMIT above.
+        - name: MODSEC_REQ_BODY_NOFILES_LIMIT
+          value: "16777216"
+        # The request content types the CRS accepts (rule 900220 via the
+        # image's 95-configure-rules.sh), pinned to Debian's list
+        # (crs-overrides.conf, id 10130) so an image bump cannot widen it.
+        # text/plain is deliberately ABSENT: ModSecurity has no body parser
+        # for it, so every ARGS-based CRS rule would inspect nothing in such a
+        # body, and no front-door workflow posts it (the logout-broadcast and
+        # note-lock beacons post form-encoded or empty bodies). Debian dropped
+        # it for that reason; if an endpoint ever needs it, scope an exception
+        # to that route in RESPONSE-999 rather than allowing it everywhere.
+        # Also absent relative to the CRS default: multipart/related and the
+        # cloudevents types, which nothing in CARLOS posts.
+        - name: ALLOWED_REQUEST_CONTENT_TYPE
+          value: "|application/x-www-form-urlencoded| |multipart/form-data| |text/xml| |application/xml| |application/soap+xml| |application/json|"
         # Log to container stdout/stderr -> host journald -> logcollect. The
         # collector splits this container's stream by journal PRIORITY into
         # waf-access (stdout) and waf-error (stderr). The full ModSecurity audit
@@ -291,10 +323,26 @@ spec:
           readOnly: true
         # Security response headers (HSTS, nosniff, SAMEORIGIN, Referrer-Policy)
         # for the app front door — included at nginx http level. See
-        # conf/waf/nginx-headers.conf for the add_header-inheritance caveat.
+        # conf/waf/nginx-headers.conf for the add_header-inheritance caveat
+        # (default.conf.template below declares no add_header for that reason).
         - name: waf-conf
           mountPath: /etc/nginx/conf.d/nginx-headers.conf
           subPath: nginx-headers.conf
+          readOnly: true
+        # The front door's server blocks, replacing the image's template (the
+        # image's documented customization point: its entrypoint envsubsts
+        # /etc/nginx/templates/**/*.template into /etc/nginx at start). Adds
+        # the credential/API throttles, the /carlos/monitoring refusal, the
+        # catch-all 444 server and the non-spoofable X-Forwarded-For. Diff it
+        # against the image's own template on every WAF_IMAGE bump.
+        - name: waf-conf
+          mountPath: /etc/nginx/templates/conf.d/default.conf.template
+          subPath: default.conf.template
+          readOnly: true
+        # The http-level limit_req/limit_conn zones those server blocks use.
+        - name: waf-conf
+          mountPath: /etc/nginx/conf.d/nginx-limits.conf
+          subPath: nginx-limits.conf
           readOnly: true
 
   volumes:

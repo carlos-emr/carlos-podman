@@ -182,6 +182,10 @@ values = {
     "eform_pdf_browser_startup_check": "off",
     "eform_pdf_browser_chromium_path": "",
     "eform_pdf_browser_chromedriver_path": "",
+    # In-app RateLimitFilter: on and enforcing, like the role default (F-18).
+    # The template's ternary token collapses to this literal value.
+    "rate_limit_enabled": "true",
+    "rate_limit_mode": "enforce",
     "buildtag": "carlos-podman",
 }
 
