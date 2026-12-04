@@ -1051,7 +1051,7 @@ if ! grep -q 'zeroDateTimeBehavior=convertToNull&' "$WORK/pin-knobs/carlos.prope
     fail=1
 fi
 
-echo "==> front door: in-app limiter enforcing, no local-IP prefix, WAF files wired (F-18/F-20)"
+echo "==> front door: in-app limiter enforcing, no local-IP prefix, WAF files wired"
 # The rendered override file must carry the WAR's enforcing posture — an
 # explicit line here beats the WAR default — and no login_local_ip prefix or
 # application-level proxy trust (Tomcat's RemoteIpValve is the one trust point).

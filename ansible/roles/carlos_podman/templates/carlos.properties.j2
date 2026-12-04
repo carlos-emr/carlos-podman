@@ -505,7 +505,7 @@ BC_MSP_OPTOUT_PROVIDER_NUMBER=
 # login_local_ip: comma-separated address PREFIXES treated as "local" — a login
 # from a matching address is never tracked or blocked by the brute-force
 # lockout, and gets the account's LOCAL PIN rule instead of its remote one
-# (usually: no PIN). EMPTY on purpose (F-20; the WAR default is empty too).
+# (usually: no PIN). EMPTY on purpose (the WAR default is empty too).
 # The old 192.168 matched every home router, VPN and guest Wi-Fi in that
 # range, and behind this WAF the address CARLOS compares is not even the
 # clinic's: under the rootless engine every client arrives as the edge
@@ -1217,7 +1217,7 @@ referral_no.pattern=^[a-zA-Z0-9]*$
 # ---------------------------------------------------------------------------
 # Rate Limiting (NIST SP 800-53 SC-5 / OWASP CRS 912xxx)
 # ---------------------------------------------------------------------------
-# CARLOS's RateLimitFilter, ON and ENFORCING (F-18). Every value below matches
+# CARLOS's RateLimitFilter, ON and ENFORCING. Every value below matches
 # the WAR's own src/main/resources/carlos.properties default; keep them in step
 # when that file changes. The WAF in front adds its own per-address throttles
 # on the credential and API routes (conf/waf/nginx-limits.conf); this is the

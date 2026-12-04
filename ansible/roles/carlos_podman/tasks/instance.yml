@@ -670,7 +670,7 @@
 # --- front-door throttling / local-IP posture (operator-owned file, ADVISORY) ----
 # Reads the carlos.properties probed above; warns, never rewrites. Its own file
 # so tests/ansible-checks.sh can drive the real tasks against a stale file.
-- name: Flag a carlos.properties that predates the F-18/F-20 posture
+- name: Flag a carlos.properties that predates the rate-limit and local-IP posture
   ansible.builtin.import_tasks: properties_posture.yml
 
 - name: Render drugref2.properties (once)

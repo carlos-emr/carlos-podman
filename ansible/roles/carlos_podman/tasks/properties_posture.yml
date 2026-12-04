@@ -5,7 +5,7 @@
 # probed the file into _carlos_props_stat / _carlos_props_body.
 #
 # carlos.properties renders once (force: false), so an install rendered from
-# the template before the F-18/F-20 change still carries its
+# the template before the rate-limit and local-IP change still carries its
 # WAF_RATE_LIMIT_ENABLED=false / WAF_RATE_LIMIT_MODE=detect and
 # login_local_ip=192.168 — and an explicit line in this override file beats
 # the WAR's (now enforcing, empty) defaults, so the in-app limiter stays off
