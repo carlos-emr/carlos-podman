@@ -1,27 +1,28 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 CARLOS Contributors
-# Refuse a WAF config whose server template applies a throttling zone that no
-# http-level file declares. Imported by instance.yml BEFORE the document-store
-# adoption, before the verbatim conf files are installed and before any pod
-# spec is re-rendered.
+# Refuse WAF files that would make nginx refuse its whole config at the next
+# WAF start: a throttling zone applied but never declared, declared twice or
+# declared by the other module's directive, or a file nginx cannot read at
+# all. Imported by instance.yml BEFORE the document-store adoption, before the
+# verbatim conf files are installed and before any pod spec is re-rendered.
 #
-# default.conf.template (server blocks) APPLIES limit_req / limit_conn zones;
-# only the http-level files the WAF pod mounts into /etc/nginx/conf.d
-# (nginx-limits.conf, nginx-headers.conf) can DECLARE them. Each of the three
-# installs with force: false, so they are operator-owned and change one at a
-# time: an operator who takes a newer template while keeping an older
-# nginx-limits.conf gets a template that names a zone nothing declares. nginx
-# then refuses the whole config ("zero size shared memory zone") at the next
-# WAF start, and the HTTPS front door stays down until the files are
+# nginx reads default.conf.template (rendered into /etc/nginx/conf.d),
+# nginx-limits.conf and nginx-headers.conf (mounted there) at http level, so
+# any of the three can declare a zone or apply one. Each installs with
+# force: false, so they are operator-owned and change one at a time: an
+# operator who takes a newer template while keeping an older
+# nginx-limits.conf gets a template that applies a zone nothing declares.
+# nginx then refuses the whole config ("zero size shared memory zone") at the
+# next WAF start, and the HTTPS front door stays down until the files are
 # reconciled.
 #
 # nginx also binds each zone name once, to the directive that declares it. A
-# zone the template applies with limit_req but a file declares with
-# limit_conn_zone (or the reverse) fails the config the same way ("already
-# declared for a different use"), and so does a second declaration of any
-# name across the two files, whichever directive makes it ("is already bound
-# to key"). So the check asks for exactly one declaration per name, made by
-# the directive that matches how the template applies it.
+# zone applied with limit_req but declared with limit_conn_zone (or the
+# reverse) fails the config the same way ("already declared for a different
+# use"), and so does a second declaration of any name across the three files,
+# whichever directive makes it ("is already bound to key"). So the check asks
+# for exactly one declaration per name, and for each applied name one made by
+# the directive that matches how it is applied.
 #
 # The check reads the EFFECTIVE set: the installed file where there is one,
 # otherwise the shipped file the install step is about to put there. Only a
@@ -29,9 +30,14 @@
 # the install step keeps and the WAF pod mounts, so it must read as a file or
 # the play stops; the shipped copy never stands in for it. The check only
 # reads; it never writes an operator file, so stopping here leaves the running
-# WAF and its mounted files exactly as they were. Comments are stripped before
-# matching, so a commented-out declaration does not count, and zone names keep
-# their case, as nginx compares them: SITE and site are two zones.
+# WAF and its mounted files exactly as they were.
+#
+# The files are read as nginx reads them (filter_plugins/carlos_nginx_zones.py):
+# comments, quotes and escapes as its tokenizer takes them (a '#' inside a
+# quoted key is text, and a commented-out declaration is none), declarations
+# only outside every block, applications at http, server and location level,
+# and zone names with their case, as nginx compares them: SITE and site are two
+# zones. A file nginx would refuse to read stops the play with nginx's error.
 ---
 - name: Find the installed WAF server template and zone files (if any)
   ansible.builtin.stat:
@@ -89,44 +95,33 @@
   loop_control:
     label: "{{ item.item.item }}"
 
-- name: Refuse WAF zone files that do not declare each applied zone exactly once, by its directive
+- name: Read the zones the WAF files name, as nginx reads the files
+  ansible.builtin.set_fact:
+    _carlos_waf_zones: "{{ _carlos_waf_effective | carlos_nginx_zones }}"
+
+- name: Refuse a WAF server template or zone file that nginx cannot read
+  ansible.builtin.assert:
+    that: _carlos_waf_zones.errors | length == 0
+    quiet: true
+    fail_msg: >-
+      nginx would not read {{ _carlos_waf_zones.errors | join('; ') }}. It
+      would refuse the whole config at the next WAF start and take the HTTPS
+      front door down, so the play stops here, before it moves any data,
+      installs any WAF file or re-renders a pod. Correct the file in
+      {{ carlos_conf_dir }}/waf/ (the shipped copy is in conf/waf/ in the
+      repo), then re-run the play.
+
+- name: Refuse WAF files that do not declare each applied zone exactly once, by its directive
   vars:
-    _tpl: >-
-      {{ _carlos_waf_effective['waf/default.conf.template']
-         | regex_replace('(?m)#.*$', '') }}
-    # Comments are stripped per file BEFORE joining, so a last-line comment in
-    # one file cannot swallow the other's first line. (Folded YAML: the
-    # backslashes below reach the regex engine as written.)
-    _http: >-
-      {{ (_carlos_waf_effective['waf/nginx-limits.conf']
-          | regex_replace('(?m)#.*$', ''))
-         ~ ' '
-         ~ (_carlos_waf_effective['waf/nginx-headers.conf']
-            | regex_replace('(?m)#.*$', '')) }}
-    # The directive name must be followed by whitespace, so limit_req_status,
-    # limit_conn_zone and the like never match. nginx reads limit_req's
-    # parameters in any order, and a zone declaration's in any order after the
-    # key, so each directive is searched up to its `;` for its zone= value;
-    # only `limit_conn NAME N;` is positional. A zone name is any token nginx
-    # takes (hyphens included): it ends at whitespace, `;`, a quote (\x22,
-    # \x27) or, in a declaration, the `:size` suffix. nginx strips the quotes
-    # from a quoted argument before it looks the zone up, so a quoted
-    # `limit_conn "NAME" N;` names NAME (a quoted `"zone=NAME"` already does).
     # unique ignores case unless told otherwise, and nginx does not: folding
     # SITE into site would hide an undeclared or twice-declared SITE, so every
     # unique below keeps case. (difference, intersect and the equalto test
     # already compare exactly.)
-    _applied_req: >-
-      {{ _tpl | regex_findall('\blimit_req\s[^;]*?\bzone=([^\s;:\x22\x27]+)')
-         | unique(case_sensitive=true) }}
-    _applied_conn: >-
-      {{ _tpl | regex_findall('\blimit_conn\s+[\x22\x27]?([^\s;\x22\x27]+)[\x22\x27]?\s')
-         | unique(case_sensitive=true) }}
+    _applied_req: "{{ _carlos_waf_zones.limit_req | unique(case_sensitive=true) }}"
+    _applied_conn: "{{ _carlos_waf_zones.limit_conn | unique(case_sensitive=true) }}"
     # Every declaration, repeats kept: a name declared twice is refused below.
-    _declared_req: >-
-      {{ _http | regex_findall('\blimit_req_zone\s[^;]*?\bzone=([^\s;:\x22\x27]+):') }}
-    _declared_conn: >-
-      {{ _http | regex_findall('\blimit_conn_zone\s[^;]*?\bzone=([^\s;:\x22\x27]+):') }}
+    _declared_req: "{{ _carlos_waf_zones.limit_req_zone }}"
+    _declared_conn: "{{ _carlos_waf_zones.limit_conn_zone }}"
     _declared: "{{ _declared_req + _declared_conn }}"
     # `difference` and `intersect` go through a Python set, so their order
     # follows the per-process string hash seed; sort so the message names
@@ -150,35 +145,46 @@
     _twice: "{{ (_twice_names or '').split() }}"
     _findings: >-
       {{ ([] if not _missing else
-           ['the template applies the zone(s) ' ~ (_missing | join(', '))
-            ~ ', but neither nginx-limits.conf nor nginx-headers.conf declares them'])
+           ['nothing declares the zone(s) ' ~ (_missing | join(', '))
+            ~ ', which limit_req or limit_conn applies'])
          + ([] if not _req_as_conn else
-           ['the template applies the zone(s) ' ~ (_req_as_conn | join(', '))
-            ~ ' with limit_req, but only a limit_conn_zone line declares them'])
+           ['the zone(s) ' ~ (_req_as_conn | join(', '))
+            ~ ' are applied with limit_req, but declared only with limit_conn_zone'])
          + ([] if not _conn_as_req else
-           ['the template applies the zone(s) ' ~ (_conn_as_req | join(', '))
-            ~ ' with limit_conn, but only a limit_req_zone line declares them'])
+           ['the zone(s) ' ~ (_conn_as_req | join(', '))
+            ~ ' are applied with limit_conn, but declared only with limit_req_zone'])
          + ([] if not _twice else
-           ['nginx-limits.conf and nginx-headers.conf together declare the zone(s) '
-            ~ (_twice | join(', ')) ~ ' more than once']) }}
+           ['the zone(s) ' ~ (_twice | join(', ')) ~ ' are declared more than once']) }}
   ansible.builtin.assert:
     that: _findings | length == 0
     quiet: true
+    # The way out changes one file at a time, each swapped in whole by a
+    # rename. Copying the shipped limits file over the live one while
+    # nginx-headers.conf still declares one of its zones, then editing
+    # nginx-headers.conf, would leave that zone declared twice in between,
+    # and a WAF restart in that window would fail to start.
     fail_msg: >-
-      The WAF server template ({{ carlos_conf_dir }}/waf/default.conf.template,
-      or the shipped copy this play would install there) and the zones that
-      nginx-limits.conf and nginx-headers.conf declare do not match:
-      {{ _findings | join('; ') }}. nginx would refuse the whole config at the
-      next WAF start and take the HTTPS front door down, so the play stops
-      here, before it moves any data, installs any WAF file or re-renders a
-      pod. nginx takes exactly one declaration per zone name, whichever
-      directive makes it, and each zone the template applies needs one, made
-      by the matching directive: limit_req_zone for limit_req, limit_conn_zone
-      for limit_conn. Copy the matching line(s) from conf/waf/nginx-limits.conf
-      in the repo into {{ carlos_conf_dir }}/waf/nginx-limits.conf, or copy the
-      shipped file over yours (cp conf/waf/nginx-limits.conf
-      {{ carlos_conf_dir }}/waf/nginx-limits.conf) and delete from
-      nginx-headers.conf any zone the shipped file also declares, then re-run
-      the play. Do not delete the limits file first: the WAF pod mounts that
-      path, so a WAF restart before the play installs a replacement would fail
-      to start.
+      The WAF files in {{ carlos_conf_dir }}/waf/ (default.conf.template,
+      nginx-limits.conf and nginx-headers.conf, or the shipped copy of any
+      this play would install there) do not declare their throttling zones the
+      way nginx needs: {{ _findings | join('; ') }}. nginx would refuse the
+      whole config at the next WAF start and take the HTTPS front door down,
+      so the play stops here, before it moves any data, installs any WAF file
+      or re-renders a pod. nginx reads the three files at http level and takes
+      exactly one declaration per zone name, whichever directive makes it,
+      and only outside every block. Each zone that limit_req or limit_conn
+      applies needs one, made by the matching directive: limit_req_zone for
+      limit_req, limit_conn_zone for limit_conn. Make each change by writing
+      the new file beside the old one and moving it over the old one with mv,
+      so a WAF restart never reads a half-written file. Add each missing
+      declaration to nginx-limits.conf (the shipped lines are in
+      conf/waf/nginx-limits.conf in the repo), and delete each extra
+      declaration, or correct its directive, where it stands. To take the
+      shipped nginx-limits.conf whole, copy it to
+      {{ carlos_conf_dir }}/waf/nginx-limits.conf.new, delete from that copy
+      each zone your template or nginx-headers.conf already declares, then mv
+      it over {{ carlos_conf_dir }}/waf/nginx-limits.conf: the other two files
+      stay as they are, so no zone is declared twice at any moment. Then
+      re-run the play. Do not delete the limits file first: the WAF pod mounts
+      that path, so a WAF restart before the play installs a replacement would
+      fail to start.

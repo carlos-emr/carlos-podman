@@ -2613,18 +2613,27 @@ Behavior changes an existing install should review before/after pulling:
     920420). One without rules 10150 and 10151 lets the CSRF token's dashes
     score as SQL characters from paranoia 3 and refuse every form POST at
     paranoia 4. A kept `nginx-limits.conf` is checked before anything is
-    installed. Between it and `nginx-headers.conf`, each zone name may be
-    declared only once, and each zone that the server template applies, such
-    as `carlos_wsrevoke`, must be declared with the matching directive:
-    `limit_req_zone` for a `limit_req` zone, `limit_conn_zone` for a
-    `limit_conn` one. Otherwise nginx would refuse the whole config at the
-    next WAF start. The play then stops, names the zones and changes
-    nothing. Copy the missing lines from
-    `conf/waf/nginx-limits.conf` into yours, or copy the shipped file over
-    yours and delete from `nginx-headers.conf` any zone it also declares, and
-    play again. Replace the file in place rather than deleting it first: the
-    WAF pod mounts that path, so a WAF restart before the play installs a
-    replacement would fail to start and leave HTTPS down.
+    installed, together with `default.conf.template` and `nginx-headers.conf`:
+    nginx reads all three at http level, and the check reads them as nginx
+    does (a `#` inside a quoted key is text; a commented-out line declares
+    nothing). Across the three files each zone name may be declared only once,
+    outside every block, and each zone that `limit_req` or `limit_conn`
+    applies, such as `carlos_wsrevoke`, must be declared with the matching
+    directive: `limit_req_zone` for a `limit_req` zone, `limit_conn_zone` for
+    a `limit_conn` one. Otherwise, or if nginx could not read one of the files
+    at all, nginx would refuse the whole config at the next WAF start. The
+    play then stops, names the zones or quotes nginx's error, and changes
+    nothing. Make each fix by writing the new file beside the old one and
+    moving it over the old one with `mv`, so a WAF restart never reads a
+    half-written file. Copy the missing lines from
+    `conf/waf/nginx-limits.conf` into yours. To take the shipped file whole,
+    copy it to `nginx-limits.conf.new` beside yours, delete from the copy each
+    zone your template or `nginx-headers.conf` already declares, and `mv` it
+    over yours: no zone is then declared twice at any moment, which a copy
+    over the live file followed by an edit of `nginx-headers.conf` would
+    allow. Then play again. Replace the file in place rather than deleting it
+    first: the WAF pod mounts that path, so a WAF restart before the play
+    installs a replacement would fail to start and leave HTTPS down.
   - **Five changes need merging by hand.** These files are operator-owned
     and not overwritten:
     - `rejectSuspiciousURIs` in `conf/tomcat/server.xml`;

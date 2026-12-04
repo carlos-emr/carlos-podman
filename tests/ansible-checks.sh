@@ -1299,15 +1299,15 @@ if grep -qF "NOTE:" "$WORK/posture-none-detect.log"; then
     fail=1
 fi
 
-echo "==> WAF zone pair: each zone the template applies is declared exactly once, by its directive"
-# default.conf.template APPLIES limit_req/limit_conn zones that only the
-# http-level files in conf.d can DECLARE, and each file installs force:false on
-# its own. A kept nginx-limits.conf that predates a zone the template now
-# applies makes nginx refuse the whole config ("zero size shared memory zone")
-# at the next WAF start, taking the front door down. The REAL task file runs
-# here against seeded install trees (the full role cannot drive a pre-created
-# conf tree in check mode; see the posture block above). It must refuse the
-# mismatch, name the zone, and leave the operator's files alone.
+echo "==> WAF zone pair: each applied zone is declared exactly once, by its directive"
+# nginx reads default.conf.template, nginx-limits.conf and nginx-headers.conf
+# at http level, and each file installs force:false on its own. A kept
+# nginx-limits.conf that predates a zone the template now applies makes nginx
+# refuse the whole config ("zero size shared memory zone") at the next WAF
+# start, taking the front door down. The REAL task file runs here against
+# seeded install trees (the full role cannot drive a pre-created conf tree in
+# check mode; see the posture block above). It must refuse the mismatch, name
+# the zone, and leave the operator's files alone.
 zonepair_play="$WORK/plays/zonepair.yml"
 cat > "$zonepair_play" <<'YML'
 - hosts: localhost
@@ -1339,16 +1339,21 @@ zp_sum="$(sha256sum < "$zp_dir/nginx-limits.conf")"
 if zonepair_run "$WORK/zonepair-stale" "$WORK/zonepair-stale.log"; then
     echo "FAIL: a kept nginx-limits.conf without carlos_wsrevoke was NOT refused"
     fail=1
-elif ! grep -qF "applies the zone(s) carlos_wsrevoke, but neither" "$WORK/zonepair-stale.log"; then
+elif ! grep -qF "nothing declares the zone(s) carlos_wsrevoke, which" "$WORK/zonepair-stale.log"; then
     echo "FAIL: the zone-pair refusal did not name the missing zone:"
     tail -20 "$WORK/zonepair-stale.log"
     fail=1
 # The WAF pod mounts the limits file, so the way out must replace it in place:
 # a file removed first is missing at any WAF restart before the play puts one
-# back, and nginx then cannot start.
-elif ! grep -qF "or copy the shipped file over yours" "$WORK/zonepair-stale.log" || \
+# back, and nginx then cannot start. Taking the shipped file whole goes through
+# a staged copy that one mv swaps in, never a copy over the live file while
+# nginx-headers.conf still declares one of its zones (a restart between the two
+# edits would load a zone declared twice).
+elif ! grep -qF "waf/nginx-limits.conf.new" "$WORK/zonepair-stale.log" || \
+     ! grep -qF "Do not delete the limits file first" "$WORK/zonepair-stale.log" || \
+     grep -qF "copy the shipped file over yours" "$WORK/zonepair-stale.log" || \
      grep -qiF "remove that file" "$WORK/zonepair-stale.log"; then
-    echo "FAIL: the zone-pair refusal does not tell the operator to replace the limits file in place:"
+    echo "FAIL: the zone-pair refusal does not tell the operator to swap a staged limits file in place:"
     tail -20 "$WORK/zonepair-stale.log"
     fail=1
 fi
@@ -1364,7 +1369,7 @@ sed 's/^limit_conn_zone \(.*zone=carlos_login_conn:.*\)$/# limit_conn_zone \1/' 
     "$shipped_limits" > "$zp_dir/nginx-limits.conf"
 cp "$ROOT/conf/waf/default.conf.template" "$zp_dir/"
 if zonepair_run "$WORK/zonepair-comment" "$WORK/zonepair-comment.log" || \
-   ! grep -qF "applies the zone(s) carlos_login_conn, but neither" "$WORK/zonepair-comment.log"; then
+   ! grep -qF "nothing declares the zone(s) carlos_login_conn, which" "$WORK/zonepair-comment.log"; then
     echo "FAIL: a commented-out limit_conn_zone was taken as declared"
     tail -20 "$WORK/zonepair-comment.log"
     fail=1
@@ -1379,7 +1384,7 @@ if ! grep -qF 'limit_req burst=20 zone=carlos_wsrevoke nodelay;' "$zp_dir/defaul
     echo "FAIL: test setup: the shipped template no longer has the carlos_wsrevoke limit_req line"
     fail=1
 elif zonepair_run "$WORK/zonepair-burstfirst" "$WORK/zonepair-burstfirst.log" || \
-   ! grep -qF "applies the zone(s) carlos_wsrevoke, but neither" "$WORK/zonepair-burstfirst.log"; then
+   ! grep -qF "nothing declares the zone(s) carlos_wsrevoke, which" "$WORK/zonepair-burstfirst.log"; then
     echo "FAIL: a burst-first limit_req naming an undeclared zone was NOT refused"
     tail -20 "$WORK/zonepair-burstfirst.log"
     fail=1
@@ -1394,7 +1399,7 @@ if ! grep -qF "limit_conn 'site-conn2' 4;" "$zp_dir/default.conf.template"; then
     echo "FAIL: test setup: the quoted limit_conn lines were not added to the template"
     fail=1
 elif zonepair_run "$WORK/zonepair-quoted" "$WORK/zonepair-quoted.log" || \
-   ! grep -qF "applies the zone(s) site-conn, site-conn2, but neither" "$WORK/zonepair-quoted.log"; then
+   ! grep -qF "nothing declares the zone(s) site-conn, site-conn2, which" "$WORK/zonepair-quoted.log"; then
     echo "FAIL: a quoted limit_conn naming an undeclared zone was NOT refused"
     tail -20 "$WORK/zonepair-quoted.log"
     fail=1
@@ -1410,7 +1415,7 @@ if ! grep -q '^limit_conn_zone \$binary_remote_addr zone=carlos_wsrevoke:10m;$' 
     echo "FAIL: test setup: carlos_wsrevoke was not redeclared with limit_conn_zone"
     fail=1
 elif zonepair_run "$WORK/zonepair-wrongtype" "$WORK/zonepair-wrongtype.log" || \
-   ! grep -qF "applies the zone(s) carlos_wsrevoke with limit_req, but only a limit_conn_zone line declares them" \
+   ! grep -qF "the zone(s) carlos_wsrevoke are applied with limit_req, but declared only with limit_conn_zone" \
        "$WORK/zonepair-wrongtype.log"; then
     echo "FAIL: a limit_req zone declared with limit_conn_zone was NOT refused"
     tail -20 "$WORK/zonepair-wrongtype.log"
@@ -1423,7 +1428,7 @@ if ! grep -q '^limit_req_zone \$binary_remote_addr zone=carlos_login_conn:10m ra
     echo "FAIL: test setup: carlos_login_conn was not redeclared with limit_req_zone"
     fail=1
 elif zonepair_run "$WORK/zonepair-wrongtype-conn" "$WORK/zonepair-wrongtype-conn.log" || \
-   ! grep -qF "applies the zone(s) carlos_login_conn with limit_conn, but only a limit_req_zone line declares them" \
+   ! grep -qF "the zone(s) carlos_login_conn are applied with limit_conn, but declared only with limit_req_zone" \
        "$WORK/zonepair-wrongtype-conn.log"; then
     echo "FAIL: a limit_conn zone declared with limit_req_zone was NOT refused"
     tail -20 "$WORK/zonepair-wrongtype-conn.log"
@@ -1439,7 +1444,7 @@ cp "$shipped_limits" "$zp_dir/nginx-limits.conf"
   echo 'limit_req_zone $binary_remote_addr zone=carlos_wsrevoke:10m rate=1r/s;'
 } > "$zp_dir/nginx-headers.conf"
 if zonepair_run "$WORK/zonepair-twice" "$WORK/zonepair-twice.log" || \
-   ! grep -qF "declare the zone(s) carlos_wsrevoke more than once" "$WORK/zonepair-twice.log"; then
+   ! grep -qF "the zone(s) carlos_wsrevoke are declared more than once" "$WORK/zonepair-twice.log"; then
     echo "FAIL: a zone declared in both http-level files was NOT refused"
     tail -20 "$WORK/zonepair-twice.log"
     fail=1
@@ -1456,7 +1461,7 @@ zp_dir="$(zonepair_seed zonepair-twotypes)"
   echo 'limit_conn_zone $binary_remote_addr zone=site-extra:1m;'
 } > "$zp_dir/nginx-limits.conf"
 if zonepair_run "$WORK/zonepair-twotypes" "$WORK/zonepair-twotypes.log" || \
-   ! grep -qF "declare the zone(s) site-extra more than once" "$WORK/zonepair-twotypes.log"; then
+   ! grep -qF "the zone(s) site-extra are declared more than once" "$WORK/zonepair-twotypes.log"; then
     echo "FAIL: a zone name declared with both limit_req_zone and limit_conn_zone was NOT refused"
     tail -20 "$WORK/zonepair-twotypes.log"
     fail=1
@@ -1474,7 +1479,7 @@ if ! grep -q 'limit_req zone=SITE burst=5;' "$zp_dir/default.conf.template"; the
     echo "FAIL: test setup: the site and SITE limit_req lines were not added to the template"
     fail=1
 elif zonepair_run "$WORK/zonepair-case-missing" "$WORK/zonepair-case-missing.log" || \
-   ! grep -qF "applies the zone(s) SITE, but neither" "$WORK/zonepair-case-missing.log"; then
+   ! grep -qF "nothing declares the zone(s) SITE, which" "$WORK/zonepair-case-missing.log"; then
     echo "FAIL: an applied SITE zone with only site declared was NOT refused"
     tail -20 "$WORK/zonepair-case-missing.log"
     fail=1
@@ -1487,7 +1492,7 @@ zp_dir="$(zonepair_seed zonepair-case-twice)"
   echo 'limit_req_zone $binary_remote_addr zone=SITE:1m rate=5r/s;'
 } > "$zp_dir/nginx-limits.conf"
 if zonepair_run "$WORK/zonepair-case-twice" "$WORK/zonepair-case-twice.log" || \
-   ! grep -qF "declare the zone(s) SITE more than once" "$WORK/zonepair-case-twice.log"; then
+   ! grep -qF "the zone(s) SITE are declared more than once" "$WORK/zonepair-case-twice.log"; then
     echo "FAIL: SITE declared twice next to one site was NOT refused"
     tail -20 "$WORK/zonepair-case-twice.log"
     fail=1
@@ -1504,12 +1509,54 @@ if zonepair_run "$WORK/zonepair-unreadable" "$WORK/zonepair-unreadable.log" || \
     tail -20 "$WORK/zonepair-unreadable.log"
     fail=1
 fi
+# 2j. Refused: the http-level files apply zones too. At http level a limit_req
+#     applies its zone to every server, and that zone needs a declaration.
+zp_dir="$(zonepair_seed zonepair-http-apply)"
+{ cat "$ROOT/conf/waf/nginx-headers.conf"
+  echo 'limit_req zone=site-http burst=5;'
+} > "$zp_dir/nginx-headers.conf"
+if zonepair_run "$WORK/zonepair-http-apply" "$WORK/zonepair-http-apply.log" || \
+   ! grep -qF "nothing declares the zone(s) site-http, which" "$WORK/zonepair-http-apply.log"; then
+    echo "FAIL: a zone nginx-headers.conf applies at http level, declared nowhere, was NOT refused"
+    tail -20 "$WORK/zonepair-http-apply.log"
+    fail=1
+fi
+# 2k. Refused: nginx reads the template at http level too, so a declaration at
+#     its top counts, and next to the limits file's own it is a second one.
+zp_dir="$(zonepair_seed zonepair-template-twice)"
+{ echo 'limit_req_zone $binary_remote_addr zone=carlos_wsrevoke:10m rate=1r/s;'
+  cat "$ROOT/conf/waf/default.conf.template"
+} > "$zp_dir/default.conf.template"
+if zonepair_run "$WORK/zonepair-template-twice" "$WORK/zonepair-template-twice.log" || \
+   ! grep -qF "the zone(s) carlos_wsrevoke are declared more than once" \
+       "$WORK/zonepair-template-twice.log"; then
+    echo "FAIL: a zone declared in both the template and the limits file was NOT refused"
+    tail -20 "$WORK/zonepair-template-twice.log"
+    fail=1
+fi
+# 2l. Refused: a file nginx cannot read at all (here a quote left open) fails
+#     the whole config, zones or not. The refusal names the file and gives
+#     nginx's own error.
+zp_dir="$(zonepair_seed zonepair-syntax)"
+{ cat "$ROOT/conf/waf/nginx-headers.conf"
+  echo 'add_header X-Site "unclosed;'
+} > "$zp_dir/nginx-headers.conf"
+if zonepair_run "$WORK/zonepair-syntax" "$WORK/zonepair-syntax.log" || \
+   ! grep -qF "nginx would not read waf/nginx-headers.conf: unexpected end of file, expecting" \
+       "$WORK/zonepair-syntax.log"; then
+    echo "FAIL: an nginx-headers.conf that nginx cannot read was NOT refused"
+    tail -20 "$WORK/zonepair-syntax.log"
+    fail=1
+fi
 # 3. Accepted: a fresh host (nothing installed: the shipped pair), an operator
 #    who retuned rates and added a zone of their own, one who moved a
 #    declaration into nginx-headers.conf (also http level, also in conf.d), one
 #    who wrote rate= before zone= in every declaration (nginx reads them in any
-#    order after the key), one whose own zone name has a hyphen and one who
-#    declares and applies both site and SITE (two zones to nginx).
+#    order after the key), one whose own zone name has a hyphen, one who
+#    declares and applies both site and SITE (two zones to nginx), one whose
+#    keys carry a '#' or a ';' (text to nginx inside quotes, and a '#' inside a
+#    word) next to a comment straight after a ';', and one whose template
+#    declares the zone it applies (the template is read at http level too).
 zonepair_seed zonepair-fresh > /dev/null
 zp_dir="$(zonepair_seed zonepair-reordered)"
 sed -E 's/^(limit_req_zone \$binary_remote_addr) (zone=[^ ]+) (rate=[^;]+);/\1 \3 \2;/' \
@@ -1539,6 +1586,25 @@ if ! grep -q 'limit_req zone=SITE burst=5;' "$zp_dir/default.conf.template"; the
     echo "FAIL: test setup: the site and SITE limit_req lines were not added to the template"
     fail=1
 fi
+zp_dir="$(zonepair_seed zonepair-quoted-hash)"
+{ grep -vE 'zone=carlos_(login|wsauth|wsapi):' "$shipped_limits"
+  echo 'limit_req_zone "$binary_remote_addr#$server_name" zone=carlos_login:10m rate=10r/s;'
+  echo 'limit_req_zone $binary_remote_addr#$server_name zone=carlos_wsauth:10m rate=10r/s;'
+  echo "limit_req_zone '\$binary_remote_addr;\$server_name' zone=carlos_wsapi:10m rate=20r/s;# limit_req_zone \$binary_remote_addr zone=carlos_login:10m rate=10r/s;"
+} > "$zp_dir/nginx-limits.conf"
+if ! grep -qF "limit_req_zone '\$binary_remote_addr;\$server_name' zone=carlos_wsapi:" "$zp_dir/nginx-limits.conf"; then
+    echo "FAIL: test setup: the quoted-key declarations were not written"
+    fail=1
+fi
+zp_dir="$(zonepair_seed zonepair-template-declares)"
+{ echo 'limit_req_zone $binary_remote_addr zone=site-tpl:1m rate=5r/s;'
+  sed 's/^\(\s*\)limit_req zone=carlos_wssoap burst=40 nodelay;/&\n\1limit_req zone=site-tpl burst=5;/' \
+      "$ROOT/conf/waf/default.conf.template"
+} > "$zp_dir/default.conf.template"
+if ! grep -q 'limit_req zone=site-tpl burst=5;' "$zp_dir/default.conf.template"; then
+    echo "FAIL: test setup: the site-tpl limit_req line was not added to the template"
+    fail=1
+fi
 zp_dir="$(zonepair_seed zonepair-tuned)"
 sed 's/rate=1r\/s;/rate=2r\/s;/' "$shipped_limits" > "$zp_dir/nginx-limits.conf"
 echo 'limit_req_zone $binary_remote_addr zone=site_extra:1m rate=5r/s;' >> "$zp_dir/nginx-limits.conf"
@@ -1547,7 +1613,8 @@ grep -v 'zone=carlos_wsrevoke:' "$shipped_limits" > "$zp_dir/nginx-limits.conf"
 { cat "$ROOT/conf/waf/nginx-headers.conf"
   echo 'limit_req_zone $binary_remote_addr zone=carlos_wsrevoke:10m rate=1r/s;'
 } > "$zp_dir/nginx-headers.conf"
-for home in zonepair-fresh zonepair-tuned zonepair-moved zonepair-reordered zonepair-hyphen zonepair-case; do
+for home in zonepair-fresh zonepair-tuned zonepair-moved zonepair-reordered zonepair-hyphen zonepair-case \
+            zonepair-quoted-hash zonepair-template-declares; do
     if ! zonepair_run "$WORK/$home" "$WORK/$home.log"; then
         echo "FAIL: the zone-pair check refused a consistent pair ($home):"
         tail -20 "$WORK/$home.log"
