@@ -1350,6 +1350,21 @@ elif zonepair_run "$WORK/zonepair-burstfirst" "$WORK/zonepair-burstfirst.log" ||
     tail -20 "$WORK/zonepair-burstfirst.log"
     fail=1
 fi
+# 2c. Refused: nginx strips the quotes from an argument before it looks the
+#     zone up, so a quoted limit_conn zone is applied like a bare one.
+zp_dir="$(zonepair_seed zonepair-quoted)"
+cp "$shipped_limits" "$zp_dir/nginx-limits.conf"
+sed "s/^\(\s*\)limit_conn carlos_login_conn 12;/&\n\1limit_conn \"site-conn\" 12;\n\1limit_conn 'site-conn2' 4;/" \
+    "$ROOT/conf/waf/default.conf.template" > "$zp_dir/default.conf.template"
+if ! grep -qF "limit_conn 'site-conn2' 4;" "$zp_dir/default.conf.template"; then
+    echo "FAIL: test setup: the quoted limit_conn lines were not added to the template"
+    fail=1
+elif zonepair_run "$WORK/zonepair-quoted" "$WORK/zonepair-quoted.log" || \
+   ! grep -qF "applies the zone(s) site-conn, site-conn2, but neither" "$WORK/zonepair-quoted.log"; then
+    echo "FAIL: a quoted limit_conn naming an undeclared zone was NOT refused"
+    tail -20 "$WORK/zonepair-quoted.log"
+    fail=1
+fi
 # 3. Accepted: a fresh host (nothing installed: the shipped pair), an operator
 #    who retuned rates and added a zone of their own, one who moved a
 #    declaration into nginx-headers.conf (also http level, also in conf.d), one

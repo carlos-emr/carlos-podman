@@ -65,10 +65,12 @@
     # key, so each directive is searched up to its `;` for its zone= value;
     # only `limit_conn NAME N;` is positional. A zone name is any token nginx
     # takes (hyphens included): it ends at whitespace, `;`, a quote (\x22,
-    # \x27) or, in a declaration, the `:size` suffix.
+    # \x27) or, in a declaration, the `:size` suffix. nginx strips the quotes
+    # from a quoted argument before it looks the zone up, so a quoted
+    # `limit_conn "NAME" N;` names NAME (a quoted `"zone=NAME"` already does).
     _applied: >-
       {{ ((_tpl | regex_findall('\blimit_req\s[^;]*?\bzone=([^\s;:\x22\x27]+)'))
-          + (_tpl | regex_findall('\blimit_conn\s+([^\s;\x22\x27]+)\s')))
+          + (_tpl | regex_findall('\blimit_conn\s+[\x22\x27]?([^\s;\x22\x27]+)[\x22\x27]?\s')))
          | unique | sort }}
     _declared: >-
       {{ _http | regex_findall('\blimit_(?:req|conn)_zone\s[^;]*?\bzone=([^\s;:\x22\x27]+):')
