@@ -1299,7 +1299,7 @@ if grep -qF "NOTE:" "$WORK/posture-none-detect.log"; then
     fail=1
 fi
 
-echo "==> WAF zone pair: a kept limits file must declare every zone the template applies"
+echo "==> WAF zone pair: each zone the template applies is declared exactly once, by its directive"
 # default.conf.template APPLIES limit_req/limit_conn zones that only the
 # http-level files in conf.d can DECLARE, and each file installs force:false on
 # its own. A kept nginx-limits.conf that predates a zone the template now
@@ -1397,6 +1397,68 @@ elif zonepair_run "$WORK/zonepair-quoted" "$WORK/zonepair-quoted.log" || \
    ! grep -qF "applies the zone(s) site-conn, site-conn2, but neither" "$WORK/zonepair-quoted.log"; then
     echo "FAIL: a quoted limit_conn naming an undeclared zone was NOT refused"
     tail -20 "$WORK/zonepair-quoted.log"
+    fail=1
+fi
+# 2d. Refused: nginx binds a zone name to the directive that declares it, so a
+#     zone the template applies with limit_req but a kept file declares with
+#     limit_conn_zone (or the reverse) fails the config as surely as a missing
+#     declaration ("already declared for a different use").
+zp_dir="$(zonepair_seed zonepair-wrongtype)"
+sed -E 's/^limit_req_zone (\$binary_remote_addr zone=carlos_wsrevoke:10m) rate=1r\/s;$/limit_conn_zone \1;/' \
+    "$shipped_limits" > "$zp_dir/nginx-limits.conf"
+if ! grep -q '^limit_conn_zone \$binary_remote_addr zone=carlos_wsrevoke:10m;$' "$zp_dir/nginx-limits.conf"; then
+    echo "FAIL: test setup: carlos_wsrevoke was not redeclared with limit_conn_zone"
+    fail=1
+elif zonepair_run "$WORK/zonepair-wrongtype" "$WORK/zonepair-wrongtype.log" || \
+   ! grep -qF "applies the zone(s) carlos_wsrevoke with limit_req, but only a limit_conn_zone line declares them" \
+       "$WORK/zonepair-wrongtype.log"; then
+    echo "FAIL: a limit_req zone declared with limit_conn_zone was NOT refused"
+    tail -20 "$WORK/zonepair-wrongtype.log"
+    fail=1
+fi
+zp_dir="$(zonepair_seed zonepair-wrongtype-conn)"
+sed -E 's/^limit_conn_zone (\$binary_remote_addr zone=carlos_login_conn:10m);$/limit_req_zone \1 rate=10r\/s;/' \
+    "$shipped_limits" > "$zp_dir/nginx-limits.conf"
+if ! grep -q '^limit_req_zone \$binary_remote_addr zone=carlos_login_conn:10m rate=10r/s;$' "$zp_dir/nginx-limits.conf"; then
+    echo "FAIL: test setup: carlos_login_conn was not redeclared with limit_req_zone"
+    fail=1
+elif zonepair_run "$WORK/zonepair-wrongtype-conn" "$WORK/zonepair-wrongtype-conn.log" || \
+   ! grep -qF "applies the zone(s) carlos_login_conn with limit_conn, but only a limit_req_zone line declares them" \
+       "$WORK/zonepair-wrongtype-conn.log"; then
+    echo "FAIL: a limit_conn zone declared with limit_req_zone was NOT refused"
+    tail -20 "$WORK/zonepair-wrongtype-conn.log"
+    fail=1
+fi
+# 2e. Refused: nginx takes one declaration per zone name, whatever the
+#     directive ("is already bound to key"). An operator who moved a
+#     declaration into nginx-headers.conf and then took the advice above to
+#     copy the shipped limits file over theirs declares that zone twice.
+zp_dir="$(zonepair_seed zonepair-twice)"
+cp "$shipped_limits" "$zp_dir/nginx-limits.conf"
+{ cat "$ROOT/conf/waf/nginx-headers.conf"
+  echo 'limit_req_zone $binary_remote_addr zone=carlos_wsrevoke:10m rate=1r/s;'
+} > "$zp_dir/nginx-headers.conf"
+if zonepair_run "$WORK/zonepair-twice" "$WORK/zonepair-twice.log" || \
+   ! grep -qF "declare the zone(s) carlos_wsrevoke more than once" "$WORK/zonepair-twice.log"; then
+    echo "FAIL: a zone declared in both http-level files was NOT refused"
+    tail -20 "$WORK/zonepair-twice.log"
+    fail=1
+elif ! grep -qF "exactly one declaration" "$WORK/zonepair-twice.log"; then
+    echo "FAIL: the duplicate-zone refusal does not say each zone takes exactly one declaration:"
+    tail -20 "$WORK/zonepair-twice.log"
+    fail=1
+fi
+# 2f. Refused: one name declared with both directives, even for a zone the
+#     template does not apply ("already declared for a different use").
+zp_dir="$(zonepair_seed zonepair-twotypes)"
+{ cat "$shipped_limits"
+  echo 'limit_req_zone $binary_remote_addr zone=site-extra:1m rate=5r/s;'
+  echo 'limit_conn_zone $binary_remote_addr zone=site-extra:1m;'
+} > "$zp_dir/nginx-limits.conf"
+if zonepair_run "$WORK/zonepair-twotypes" "$WORK/zonepair-twotypes.log" || \
+   ! grep -qF "declare the zone(s) site-extra more than once" "$WORK/zonepair-twotypes.log"; then
+    echo "FAIL: a zone name declared with both limit_req_zone and limit_conn_zone was NOT refused"
+    tail -20 "$WORK/zonepair-twotypes.log"
     fail=1
 fi
 # 3. Accepted: a fresh host (nothing installed: the shipped pair), an operator

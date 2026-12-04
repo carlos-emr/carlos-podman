@@ -2613,15 +2613,18 @@ Behavior changes an existing install should review before/after pulling:
     920420). One without rules 10150 and 10151 lets the CSRF token's dashes
     score as SQL characters from paranoia 3 and refuse every form POST at
     paranoia 4. A kept `nginx-limits.conf` is checked before anything is
-    installed: if it (with `nginx-headers.conf`) does not declare every zone
-    that the server template applies, such as `carlos_wsrevoke`, nginx would
-    refuse the whole config at the next WAF start. The play then stops,
-    names the missing zones and changes nothing. Copy those
-    `limit_req_zone`/`limit_conn_zone` lines from `conf/waf/nginx-limits.conf`
-    into yours, or copy the shipped file over yours, and play again. Replace
-    the file in place rather than deleting it first: the WAF pod mounts that
-    path, so a WAF restart before the play installs a replacement would fail
-    to start and leave HTTPS down.
+    installed. Between it and `nginx-headers.conf`, each zone name may be
+    declared only once, and each zone that the server template applies, such
+    as `carlos_wsrevoke`, must be declared with the matching directive:
+    `limit_req_zone` for a `limit_req` zone, `limit_conn_zone` for a
+    `limit_conn` one. Otherwise nginx would refuse the whole config at the
+    next WAF start. The play then stops, names the zones and changes
+    nothing. Copy the missing lines from
+    `conf/waf/nginx-limits.conf` into yours, or copy the shipped file over
+    yours and delete from `nginx-headers.conf` any zone it also declares, and
+    play again. Replace the file in place rather than deleting it first: the
+    WAF pod mounts that path, so a WAF restart before the play installs a
+    replacement would fail to start and leave HTTPS down.
   - **Five changes need merging by hand.** These files are operator-owned
     and not overwritten:
     - `rejectSuspiciousURIs` in `conf/tomcat/server.xml`;
