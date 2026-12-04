@@ -60,7 +60,7 @@ journal via Podman's journald driver):
 
 | Container | Image | Role |
 | --- | --- | --- |
-| `carlos` | `localhost/carlos-app` (built here) | CARLOS on Tomcat 11 / JDK 21, context path `/carlos` |
+| `carlos` | `localhost/carlos-app` (built here) | CARLOS on Tomcat 11 / JDK 25, context path `/carlos` |
 | `drugref` | `localhost/carlos-drugref` (built here) | DrugRef2026 drug/interaction lookups, Tomcat on `127.0.0.1:8180` |
 | `db` | `mariadb` (official) | MariaDB, reuses the existing datadir; binds in-pod loopback only — host admin via the unix socket at `$EMR_HOME/run/db-socket` or `podman exec` |
 | `mysqld-exporter` | `quay.io/prometheus/mysqld-exporter` | *obs-profile-gated* — MariaDB metrics on pod loopback `:9104` (least-priv `exporter` account; runs non-root); not rendered when `carlos_obs_enabled: false` |
@@ -115,7 +115,7 @@ Files:
   GitHub — or, when the pinned release publishes one, downloads the release's
   WAR asset instead (sha256-verified `download` stage, selected by
   `carlos-ctl build` via `CARLOS_WAR_STAGE=download`) — and bakes it into
-  `tomcat:11.0-jdk21-temurin`
+  `tomcat:11.0-jdk25-temurin`
 - `Containerfile.drugref` — same pattern for DrugRef2026 (`drugref2.war`),
   including the release-WAR `download` stage; mirrors the upstream
   devcontainer's drugref service
@@ -124,10 +124,12 @@ Files:
   (Tomcat **11** — the old OpenO-era `server.xml` targets an older Tomcat),
   `tomcat/context.xml` (SameSite=Lax session cookie), `tomcat/logging.properties`
   (console-only JULI shared by both Tomcats), `drugref/server.xml` (connector
-  on 8180, shutdown port disabled), `drugref/drugref2-context.xml` (baked
+  on 8180 with `rejectSuspiciousURIs`, shutdown port disabled),
+  `drugref/drugref2-context.xml` (baked
   into the DrugRef image), `mariadb/zz-carlos.cnf` (`innodb_page_size=32K`
   kept to match existing data; binlog + loopback bind), and the WAF tuning
-  files `waf/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf` +
+  files `waf/REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf`,
+  `waf/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf` +
   `waf/nginx-headers.conf`
 - `scripts/dev-setup.sh` — helper for the QUICKSTART dev walk-through:
   automates the instance directory layout, verbatim conf copies, and the
@@ -178,6 +180,7 @@ Files:
   - [Rootless engine](#rootless-engine)
   - [Least-privilege DB accounts](#least-privilege-db-accounts)
 - [WAF/DB network isolation](#wafdb-network-isolation)
+- [Front-door throttling](#front-door-throttling)
 - [The observability pod is optional](#the-observability-pod-is-optional)
 - [DrugRef](#drugref)
 - [Logs & metrics](#logs--metrics)
@@ -1005,7 +1008,7 @@ upstream migration README stays authoritative for both provinces.
 | | openo-app (old) | carlos-app (new) |
 | --- | --- | --- |
 | App image | `localhost/open-o-mc-demo` + `/workspace` source and `.m2` mounts | WAR baked into `localhost/carlos-app` at build time; no source/Maven mounts |
-| Runtime | older Tomcat / JVM with CMS GC flags | Tomcat 11, JDK 21, G1 GC (`-XX:+UseConcMarkSweepGC` etc. no longer exist and would abort the JVM) |
+| Runtime | older Tomcat / JVM with CMS GC flags | Tomcat 11, JDK 25, G1 GC (`-XX:+UseConcMarkSweepGC` etc. no longer exist and would abort the JVM) |
 | Context path | `/oscar` | `/carlos` (`/` redirects) |
 | Properties | `oscar.properties` secret → `/root/oscar.properties` | host file, assembled by an initContainer into a tmpfs `emptyDir` at `/run/carlos-config/carlos.properties` via `-Dcarlos_override_properties` |
 | Documents | `/var/lib/OpenoDocument` | `/var/lib/CarlosDocument` (host dir renamed once by the playbook; compat mount at the old paths) |
@@ -1209,18 +1212,270 @@ prints an advisory when the line is missing, and `carlos-ctl check` probes
 the boundary live from inside the waf container.
 
 The login/session regression the old deferral warned about is handled in
-`conf/tomcat/server.xml`: `RemoteIpValve` no longer pins
-`internalProxies="127\.0\.0\.1"` — the attribute is omitted, which selects
-Tomcat's default internal-proxy set (loopback + RFC1918 + CGNAT + link-local)
-and therefore matches the WAF's dynamically-assigned pod-subnet address. That
-trust is safe because neither Tomcat connector is published on a host
-interface (`:8080` is loopback-pinned, `:8443` is pod-network-only) — the
-only peers that can connect are pod-network members, all inside the trust
-boundary. **Verify a live login after deploying this topology** (Secure
-cookie present, redirects stay `https://`) — `carlos-ctl check` proves the
-network paths (`waf → app:8443` reachable, `waf → app:8080` plaintext
-refused, `waf → app:3306` refused, `waf → obs:9428` refused) and the front
-door end to end, but cannot exercise the cookie flow.
+`conf/tomcat/server.xml`: `RemoteIpValve` trusts `X-Forwarded-*` from
+`internalProxies="10\.\d{1,3}\.\d{1,3}\.\d{1,3}"`, the netavark default pool
+the WAF's dynamically-assigned pod-subnet address comes from. It is pinned to
+10/8 rather than Tomcat's default set, which also trusts the 192.168/16 and
+172.16/12 ranges real LAN clients sit on. The trust is safe because neither
+Tomcat connector is published on a host interface (`:8080` is
+loopback-pinned, `:8443` is pod-network-only), so the only peers that can
+connect are pod-network members inside the trust boundary. The WAF sets
+`X-Forwarded-For` to the address it saw rather than appending to the
+client's value (see [Front-door throttling](#front-door-throttling)). A host
+whose netavark `default_subnet_pools` lie outside 10/8 must widen the regex.
+
+**Verify a live login after deploying this topology** (Secure cookie
+present, redirects stay `https://`). `carlos-ctl check` proves the network
+paths (`waf → app:8443` reachable, `waf → app:8080` plaintext refused,
+`waf → app:3306` refused, `waf → obs:9428` refused) and the front door end to
+end, but cannot exercise the cookie flow.
+
+## Front-door throttling
+
+Two layers throttle the routes an attacker can use without an account: the
+sign-in and API routes. The clinical application itself is a chatty AJAX UI
+that a whole clinic reaches from one address. The WAF sets no limit on it,
+and neither layer gives it a tier of its own. Only the in-app global tier
+covers it: 3000 requests a minute per address on every path, a flood
+backstop sized for a whole clinic.
+
+**At the WAF (nginx).** `conf/waf/nginx-limits.conf` declares per-address
+`limit_req`/`limit_conn` zones, and `conf/waf/default.conf.template` applies
+them. The template is mounted over the CRS image's own server template, which
+is the image's documented customization point; every other image template and
+entrypoint step runs as shipped. Zone names, rates and routes match the Debian
+package's nginx site:
+
+| Zone | Routes under `/carlos` (any case, with or without `;` path parameters) | Rate, burst | Connections per address |
+|---|---|---|---|
+| `carlos_login` | `/login`, `/forcepasswordreset*`, `/mfa/loginMfa` | 10 r/s, 20 | 12 |
+| `carlos_wsauth` | `/ws/LoginService`, `/ws/oauth/initiate`, `/ws/oauth/token` | 10 r/s, 20 | 12 |
+| `carlos_wsapi` | `/ws/services/…`, `/ws/oauth/authorize` | 20 r/s, 40 | — |
+| `carlos_wsrest` | `/ws/rs/…` (the session REST API the UI itself calls) | 50 r/s, 200 | — |
+| `carlos_wsrevoke` | `/ws/rs/soapTokens` (SOAP token revocation, kept apart so the rest of `/ws/rs` cannot use up its budget) | 1 r/s, 20 | — |
+| `carlos_wssoap` | every other `/ws/…` SOAP service | 20 r/s, 40 | — |
+
+Excess requests get **429** (logged to the `waf-error` stream), not nginx's
+default 503. Everything else has no edge limit.
+
+Every zone counts per address and before CARLOS checks who is asking, so a
+flood aimed at `/ws/rs/soapTokens` itself, from an administrator's own address,
+can still exhaust its budget. Under the rootless engine that address is
+everyone's (see "The rootless caveat" below): about one call a second from
+anyone who can reach the front door keeps `carlos_wsrevoke` empty. The zone
+stays anyway. The CARLOS release this deployment installs by default
+(2026.08.0-beta8) writes an audit row for every call it refuses for want of a
+session, and the zone is the only bound on such calls to this path. A
+per-address and server-wide budget for those rows arrives with
+carlos-emr/carlos#6509, planned for 2026.08.0-beta10; revisit the zone once
+that release ships.
+
+If a SOAP token revocation answers 429, change the account's password
+(Administration > User Management > Search/Edit/Delete Security Records). That
+invalidates every SOAP token the account holds for good, and no nginx zone
+covers that page. With the in-app limiter in its default detect mode, nothing
+refuses that page. If you set the limiter to enforce, the page counts against
+CARLOS's overall allowance of 3000 a minute (see the tiers below). Once that
+allowance is spent from the same address (under the rootless engine, by
+anyone), the page answers 429 too: wait for the 60-second window to turn over,
+or set the limiter back to detect. An expiry date of today or earlier, set on
+the same page, also stops every token at once, but only while the date stays:
+the tokens are not deleted. Before you clear the date or move it later, change
+the password or revoke the tokens, or wait the 24 hours after which every token
+lapses. A future expiry date stops nothing until it arrives. The same template
+also refuses, at the edge:
+
+- `/carlos/monitoring` (JavaMelody) and `/carlos/ws/SystemInfoService`: 404.
+  Current WARs answer JavaMelody only to in-pod loopback callers anyway.
+  Older WARs served it behind BASIC auth with GC, heap-dump and
+  session-kill actions.
+- A path segment that nginx and Tomcat resolve differently (`/.;x/`,
+  `/..;x/`, `/;x/`): 400. Such a path would otherwise miss every throttled
+  location yet still reach the route in Tomcat. Tomcat's
+  `rejectSuspiciousURIs`, now set on both connectors in
+  `conf/tomcat/server.xml` and on DrugRef's connector in
+  `conf/drugref/server.xml`, refuses the same shapes on its side, plus `%2e`
+  dot segments and encoded control characters or `/`.
+- Any `Host` other than `carlos_server_name`, `carlos_bind_ip` or an entry
+  in `carlos_waf_server_aliases`: the catch-all default server closes the
+  connection without answering (444). With `carlos_bind_ip: 0.0.0.0` the
+  bind address is not accepted as a name; list the host's own addresses in
+  `carlos_waf_server_aliases`.
+
+There is no HTTP-to-HTTPS redirect. Port 80 is not served; in acme mode
+certbot borrows it only while a renewal runs.
+
+**In the application.** CARLOS's `RateLimitFilter` is on, with the WAR's own
+tiers, each counted per address over a fixed 60-second window. It runs in
+detect mode: a request over a tier is logged and still served. The WAR's own
+default is enforce; "The rootless caveat" below explains why this deployment
+only logs, and "Turning in-app enforcement on" when to switch.
+`carlos_rate_limit_enabled` and `carlos_rate_limit_mode` fill in the
+`WAF_RATE_LIMIT_ENABLED` and `WAF_RATE_LIMIT_MODE` lines when the play first
+renders `carlos.properties`; on an existing install, edit the lines there.
+The tiers:
+
+- 3000 requests overall, static assets included; a request to a route below
+  must pass both this and its route's own tier, except SOAP token revocation;
+- 30 to `/login`, `/mfa/…` and `/ws/LoginService`;
+- 10 to `/forcepasswordreset` and to `/forcepasswordresetSubmit`;
+- 60 to `/ws/oauth/…`, and 30 to each lab upload route;
+- 30 to `/ws/rs/soapTokens` (SOAP token revocation), counted on that tier
+  alone (`WAF_RATE_LIMIT_INDEPENDENT_PATHS`): it takes nothing from the 3000
+  and is still served once they are used up, so an administrator can revoke a
+  token while the token, or the clinic's other traffic, has spent them.
+  CARLOS reads that setting from the release that includes
+  carlos-emr/carlos#6509, planned for 2026.08.0-beta10; check the release
+  notes of the WAR you deploy. An older WAR ignores the line and counts
+  revocation against the 3000 as well, so there it answers 429 once the 3000
+  are spent; change the account's password instead, as described above;
+- 1200 to the rest of `/ws/…`.
+
+In enforce mode, excess requests get 429 with `Retry-After`. `login_local_ip`
+is now empty.
+It lists the address prefixes CARLOS treats as on the clinic network: never
+locked out after failed logins, and given each account's local PIN rule rather
+than its remote one.
+
+**Whose address is counted.** nginx sets `X-Forwarded-For` to the TCP peer it
+saw. A client's own `X-Forwarded-For` or `X-Real-IP` is discarded, never
+appended to. Tomcat's `RemoteIpValve` trusts that header only from the pod
+network (10/8), and turns the single value into the request's address before
+any CARLOS filter runs. So the rate limiters, the login lockout,
+`login_local_ip` and the PHI-access audit trail all see the address nginx saw,
+and nothing a client can forge.
+
+Before this change the header was appended to. Under the rootless engine the
+address nginx sees is itself a 10.x address, so the valve skipped it and
+recorded whatever the client had put in the header. Combined with the old
+`login_local_ip=192.168`, any client could claim to be local.
+
+`WAF_TRUSTED_PROXY_IPS`/`CIDRS` stay empty, so the valve is the one trust
+point. `tests/unit/test_waf_conf.py` pins each link of this chain.
+
+**The rootless caveat: one shared address.** The WAF publishes its port
+through podman's `rootlessport` forwarder. Because the edge network is a
+user-defined network, `rootlessport` replaces every client's source address
+with one from the rootless network namespace. That is documented behaviour
+through podman 5.x, and podman 6.0 and 6.1 keep it by default.
+
+nginx therefore sees **one address for every client**, clinic and internet
+alike, and every budget above is shared:
+
+- **Normal use** stays inside the budgets, which are sized for a whole clinic
+  behind one NAT. A busy shift start can still reach the in-app `/login`
+  tier: 30 login requests a minute across the whole clinic. Heavy REST use
+  from many browsers can approach the `/ws/` tier, which averages 20 requests
+  a second. In detect mode, reaching an in-app tier only writes a log line.
+- **A flood locks the clinic out.** Anyone who can reach the front door and
+  floods a route the WAF throttles blocks that route for the clinic too, for
+  as long as the flood lasts. An enforcing in-app limiter would add the same
+  effect at far lower volume: 31 `/login` requests a minute from outside
+  would refuse the clinic's logins until the 60-second window turns over.
+  That is why the in-app limiter only logs here. This matters most on an
+  internet-exposed front door. An EMR reachable only from the clinic LAN or
+  VPN largely avoids it.
+- **The logs record the shared address**, not the client's. This applies to
+  the WAF access log, Tomcat's access log and the audit trail (risk register
+  row 17).
+
+**Turning in-app enforcement on.** Switch the in-app limiter to enforce only
+once client addresses are preserved (below), or when the front door is
+reachable only from the clinic LAN or VPN. It takes two steps, because
+`carlos.properties` is rendered once and then operator-owned:
+
+1. Set `WAF_RATE_LIMIT_MODE=enforce` in the installed
+   `$EMR_HOME/container/conf/carlos/carlos.properties`, then run
+   `carlos-ctl play`. The play restarts the app pod, and CARLOS reads the
+   file again.
+2. Set `carlos_rate_limit_mode: enforce` in host_vars too. It changes nothing
+   on this install, but a reinstall renders the file with it.
+
+If you do only step 2, the play prints a WARNING that the installed file only
+logs. If you do only step 1, every play prints a NOTE that the installed file
+enforces while host_vars ask for detect. If clinic staff then hit a tier,
+raise it: edit the `WAF_RATE_LIMIT_*` lines of the installed
+`carlos.properties`, then `carlos-ctl play`. To go back to logging only, set
+`detect` in both places. `carlos_rate_limit_enabled: false` with
+`WAF_RATE_LIMIT_ENABLED=false` turns the in-app limiter off altogether, its
+log lines included.
+
+**Getting real client addresses back.** podman 6.0 added an experimental
+forwarder that keeps the client's address. To use it, set this in the
+rootless service user's `~/.config/containers/containers.conf`:
+
+```ini
+[network]
+rootless_port_forwarder = "pasta"
+```
+
+It needs a passt build that ships `pesto` (passt 2026-05-07 or later).
+Nothing in the WAF, Tomcat or CARLOS changes: the per-address zones and tiers
+simply become per client.
+
+The forwarder is experimental upstream and untested here. After enabling it:
+
+1. Take the instance down and up again (`carlos-ctl down`, then
+   `carlos-ctl play`).
+2. Confirm that `waf-access` lines show real client addresses.
+3. Confirm that a live login still works.
+
+podman's development branch also documents `rootlessport` itself keeping
+remote TCP client addresses when nft or iptables is present. As of 2026-12
+no released podman does this.
+
+**Request bodies, methods and CRS exclusions.** These settings follow the
+Debian package (`debian/assets/modsecurity/` in carlos-emr/carlos):
+
+- **Body size.** `MODSEC_REQ_BODY_NOFILES_LIMIT` is 16 MB. The image default
+  of 128 KB, with Reject, returned 413 for an eForm with signature images or
+  a long letter.
+- **Argument count.** `MODSEC_ARGUMENTS_LIMIT` is 2000, Debian's
+  `SecArgumentsLimit`; the image default is 1000. The image applies the same
+  number to rule 200007, which answers **400** to a request with that many
+  arguments (query plus body) rather than inspect only part of it. CARLOS
+  forms post hundreds of fields.
+- **Methods.** `ALLOWED_METHODS` is Debian's list: `GET HEAD POST OPTIONS
+  PUT DELETE PATCH`. The CRS default leaves out PUT and DELETE, so CRS rule
+  911100 refused the REST API's updates and deletions (demographics,
+  pharmacies, eForms, demographic merge, SOAP tokens under `/carlos/ws/rs`
+  and `/carlos/ws/services`). No CARLOS endpoint declares PATCH today; it is
+  listed so both deployments share one policy. TRACE and CONNECT stay out.
+- **Content types.** The accepted types are pinned to form-encoded,
+  multipart/form-data, XML, SOAP and JSON. `text/plain` and
+  `application/octet-stream` are refused: ModSecurity has no body parser for
+  either, so the CRS argument rules would inspect nothing in such a body.
+- **The CDS chunk upload.** The CDS import sends each file as raw
+  `application/octet-stream` chunks. `REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf`
+  admits that type for one transaction only when every selector of Debian's
+  rule matches. The request must be a `POST` to exactly
+  `/carlos/form/cdsUpload` with one `operation=chunk` query parameter, a
+  single `Content-Type: application/octet-stream`, and no `;` or `%` in the
+  raw URI. The rule removes no CRS rule. Such a chunk over 16 MiB gets 413,
+  whether it declares its length or not; the upload service's own cap
+  (default 4 MiB) still applies behind it. Without this rule CRS rule 920420
+  refused every chunk, and no CDS import could be uploaded through the front
+  door.
+- **CRS exclusions.** `RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf` exempts
+  the exact `JSESSIONID` cookie from the SQLi/XSS rule groups, as Debian
+  does.
+- **The CSRF token.** CSRFGuard's token (`CSRF-TOKEN`) is 32 upper-case
+  letters and digits in eight dash-separated groups of four. From paranoia 3
+  its dashes score as SQL characters (CRS 942431/942432); at paranoia 4 they
+  refuse every form POST. Earlier Debian packages exempted the argument from
+  the SQLi/XSS groups at configuration time, which covers any value on every
+  route. CSRFGuard checks the token only on POST, PUT, DELETE and PATCH, and
+  not on `/ws/…`, `/login`, `/index` or `/logout`, so on a GET a payload in
+  `CSRF-TOKEN` reached the application uninspected. Here `REQUEST-900`
+  (rules 10150 and 10151) exempts it for one request, and only when every
+  `CSRF-TOKEN` value has exactly the token's shape. Any other value, another
+  length included, is inspected like any other argument.
+
+The two rule files are mounted into the image's `/opt/owasp-crs/rules/`,
+which it loads after `crs-setup.conf` in file-name order: `REQUEST-900`
+before every CRS rule, `RESPONSE-999` after all of them. The CDS rule ids are
+Debian's (10131 to 10133), and so are the token's (10150 and 10151), so an
+audit-log entry names the same rule on both deployments.
 
 ## The observability pod is optional
 
@@ -1312,7 +1567,9 @@ same source and layout the upstream devcontainer uses
   own `META-INF/context.xml`: that in-WAR valve uses a
   `${…:127.0.0.1/32,::1/128}` placeholder default that RemoteCIDRValve
   cannot parse (it splits `allow` on commas before property substitution —
-  the upstream devcontainer overrides it for the same reason).
+  the upstream devcontainer overrides it for the same reason). The
+  connector also sets `rejectSuspiciousURIs="true"`, as the CARLOS
+  connectors do (see [Front-door throttling](#front-door-throttling)).
 - The playbook renders `drugref2.properties` once (operator-owned) to
   `$EMR_HOME/container/conf/drugref/drugref2.properties` (read by the
   `drugref-init` initContainer and assembled into the `drugref-config` tmpfs
@@ -1613,6 +1870,7 @@ can find every accepted risk and every knob that changes it in one place.
 | 14 | **Maven dependency cache** (`--mount=type=cache`) survives `podman build --no-cache` — a dependency fetched in a prior build is reused without re-verification. For a fully pristine audited release, wipe the build cache volume first (`podman system prune --build-cache`, service user) so the dependency-lock check resolves a fresh tree | Containerfile comments; build docs | wipe the cache before a release build |
 | 15 | **`tini`/`unzip` install unpinned** inside the digest-pinned base (same-distro-snapshot versions vary as the repo moves) and the images build with `-DskipTests` (upstream CI is the test authority; the post-build smoke + `rebuild` readiness gate the deploy path) | Containerfile comments | accepted — the digest-pinned base bounds the drift |
 | 16 | **Manual `mariadb-hot` physical snapshots are never reaped** — retention is the operator's (the disk monitor and the reclaim order below are the backstop) | Native MariaDB physical backups section; disk-reclaim order | delete analysed snapshots by hand |
+| 17 | **Client addresses are not preserved** under the rootless engine (podman `rootlessport`): the WAF, Tomcat and the audit trail record one shared edge-network address for every client, and every per-address throttle (nginx zones, the in-app rate-limit tiers, the login lockout) is one budget shared by the whole clinic and anyone who can reach the front door. An outsider who floods a credential route also 429s the clinic's logins until the flood stops; one who sends about one call a second to `/ws/rs/soapTokens` holds SOAP token revocation at 429 | [Front-door throttling](#front-door-throttling); `conf/waf/nginx-limits.conf` | keep the front door off the internet (LAN/VPN); podman ≥ 6.0 `rootless_port_forwarder = "pasta"` (experimental) restores client addresses; the in-app limiter only logs by default (`carlos_rate_limit_mode: detect`), so its tiers refuse nothing; change the account's password when revocation answers 429 |
 
 Review cadence suggestion: re-read this table (and re-run `carlos-ctl check`
 + `alert-test`) at every major upgrade and at least annually, and record the
@@ -2340,9 +2598,104 @@ Behavior changes an existing install should review before/after pulling:
   front-door blackhole), and the owning instance must admit each sibling's
   front door via `carlos_host_firewall_extra_allow` (list of {ip, port}
   pairs), or siblings' traffic hits the drop policy.
-- `login_local_ip=192.168` in carlos.properties treats any 192.168/16
-  client as "local" for login handling — inherited upstream; adjust to
-  your management subnet if it matters behind your WAF.
+- **Front-door throttling and the client address** (see
+  [Front-door throttling](#front-door-throttling)):
+  - **New WAF files land on the next play, if nothing is in their way.**
+    No earlier release installed `conf/waf/default.conf.template`,
+    `conf/waf/nginx-limits.conf` or
+    `conf/waf/REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf`, so the next play
+    creates them and the re-rendered WAF pod spec mounts them. After that
+    they are operator-owned like the other conf files, and a later play never
+    overwrites them. If one of those paths already holds a file, for example
+    one you wrote by hand, the play keeps your file and prints the drift
+    WARNING for it. Merge the shipped file into yours. Until you do, a
+    `REQUEST-900` without the CDS rule refuses every CDS chunk upload (CRS
+    920420). One without rules 10150 and 10151 lets the CSRF token's dashes
+    score as SQL characters from paranoia 3 and refuse every form POST at
+    paranoia 4. A kept `nginx-limits.conf` is checked before anything is
+    installed, together with `default.conf.template` and `nginx-headers.conf`:
+    nginx reads all three at http level, and the check reads them as nginx
+    does (a `#` inside a quoted key is text; a commented-out line declares
+    nothing). Across the three files each zone name may be declared only once,
+    outside every block, and each zone that `limit_req` or `limit_conn`
+    applies, such as `carlos_wsrevoke`, must be declared with the matching
+    directive: `limit_req_zone` for a `limit_req` zone, `limit_conn_zone` for
+    a `limit_conn` one. Otherwise, or if nginx could not read one of the files
+    at all, nginx would refuse the whole config at the next WAF start. The
+    play then stops and names the zones or quotes nginx's error. By then it
+    has set up the host, installed `carlos-ctl` and made the instance's
+    directories, but it has moved no document data, installed no WAF file
+    and re-rendered no pod spec. Make each fix by writing the new file beside
+    the old one and moving it over the old one with `mv`, so a WAF restart
+    never reads a half-written file. Copy the missing lines from
+    `conf/waf/nginx-limits.conf` into yours. To take the shipped file whole,
+    copy it to `nginx-limits.conf.new` beside yours and edit the copy: add
+    each declaration from yours that the shipped file lacks, for a zone your
+    template or `nginx-headers.conf` applies, then delete each zone your
+    template or `nginx-headers.conf` already declares. Then `mv` the copy
+    over yours. The swap neither drops a declaration the other two files
+    rely on nor adds a second one; a copy over the live file followed by an
+    edit of `nginx-headers.conf` can do both. Then play again. Replace the
+    file in place rather than deleting it first: the WAF pod mounts that
+    path, so a WAF restart before the play installs a replacement would fail
+    to start and leave HTTPS down.
+  - **Five changes need merging by hand.** These files are operator-owned
+    and not overwritten:
+    - `rejectSuspiciousURIs` in `conf/tomcat/server.xml`;
+    - `rejectSuspiciousURIs` in `conf/drugref/server.xml`;
+    - the JSESSIONID exclusion in
+      `conf/waf/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf` (the CSRF-token
+      exemption arrives with `REQUEST-900`; if your copy of `RESPONSE-999`
+      exempts `ARGS:CSRF-TOKEN` outright, delete those lines);
+    - the `Rate Limiting` block of `carlos.properties`;
+    - the empty `login_local_ip` in `carlos.properties`.
+
+    The play prints a drift WARNING for the three conf files. For
+    `carlos.properties` it warns when the installed file turns the in-app
+    limiter off, leaves it log-only while `carlos_rate_limit_mode` asks for
+    `enforce`, or sets a non-empty `login_local_ip`.
+    It reads the file as CARLOS does: `key value` and `key: value` lines
+    count, the last duplicate wins, only `true`, `yes` or `on` (any case)
+    turn the limiter on, and only `enforce` (any case) answers 429. A
+    host_vars `carlos_rate_limit_mode: detect` (the default) or
+    `carlos_rate_limit_enabled: false` that the installed file does not
+    reflect gets a NOTE (see
+    [Front-door throttling](#front-door-throttling)). The DrugRef image
+    bakes the new `server.xml` as its default, but the installed copy is the
+    one mounted over it.
+  - **Why `carlos.properties` matters.** The old template's explicit
+    `WAF_RATE_LIMIT_ENABLED=false` and `login_local_ip=192.168` override
+    the WAR's enforcing, empty defaults. Until you merge them, the in-app
+    limiter stays off; the merged block turns it on in detect mode. The
+    nginx throttles apply either way.
+  - **The stale `login_local_ip=192.168`.** While every client arrives as
+    the 10.x gateway, it matches nobody. Once client addresses are
+    preserved, it would exempt real 192.168 clients. Before this change any
+    client could claim a 192.168 address through `X-Forwarded-For`, which
+    the WAF now overwrites.
+  - **Unknown hostnames are refused.** The front door now answers only
+    `carlos_server_name` and `carlos_bind_ip`. Add every other name
+    clinicians type to `carlos_waf_server_aliases`, or those requests are
+    closed (444). With `carlos_bind_ip: 0.0.0.0`, the host's own addresses
+    must also be listed there.
+  - **Request content types are pinned.** The WAF now accepts only
+    form-encoded, multipart/form-data, XML, SOAP and JSON bodies. The CRS
+    default's `multipart/related` and cloudevents types are refused; nothing
+    in CARLOS posts them.
+  - **CDS imports upload through the front door.** The CDS chunk upload's
+    `application/octet-stream` body was refused (403, CRS rule 920420), so
+    no CDS file could be uploaded. It is now admitted on that one route
+    only, by the new `REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf`, which
+    lands with the next play like the other new WAF files.
+  - **REST updates and deletions pass the WAF.** PUT, DELETE and PATCH were
+    refused (403, CRS rule 911100) under the image's default method list.
+    REST clients that update or delete records through `/carlos/ws/rs` or
+    `/carlos/ws/services` now reach CARLOS, which still checks each call's
+    privileges.
+  - **Larger forms are accepted.** The image's 128 KB cap on non-upload
+    bodies is raised to 16 MB, and a request may now carry up to 1999
+    arguments (query plus body). The old limit refused 1000 or more with
+    400 (rule 200007); 2000 or more is still refused.
 
 ### Data-safety invariants
 
@@ -3185,7 +3538,9 @@ rendered knobs: `carlos_tz`, `carlos_log_verbosity`,
 tuning (`carlos_waf_image`, `carlos_waf_paranoia`,
 `carlos_waf_anomaly_inbound`, `carlos_waf_anomaly_outbound`,
 `carlos_waf_ssl_protocols`, `carlos_waf_ssl_ciphers`,
-`carlos_waf_audit_log_parts`).
+`carlos_waf_audit_log_parts`, `carlos_waf_server_aliases`), and the in-app
+rate limiter (`carlos_rate_limit_enabled`, `carlos_rate_limit_mode`; see
+[Front-door throttling](#front-door-throttling)).
 
 **WAF paranoia level (`carlos_waf_paranoia`, default 1).** CRS paranoia 1 is
 deliberate for an EMR: CARLOS is a form-heavy clinical app, and higher
@@ -3194,7 +3549,9 @@ paranoia levels flag increasing amounts of *legitimate* clinical input
 false-positive rate against real patient care. Raise it per-install only
 after watching the `waf-error` log stream for what a level would block, and
 add targeted exclusions in
-`conf/waf/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf` (operator-owned)
+`conf/waf/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf` (operator-owned;
+rule-target updates) or, for request-keyed exceptions that must run before
+the CRS rules, `conf/waf/REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf`,
 rather than lowering the level globally. The security response headers on the
 app front door (HSTS, `X-Content-Type-Options`, `X-Frame-Options:
 SAMEORIGIN`, `Referrer-Policy`) live in `conf/waf/nginx-headers.conf`;

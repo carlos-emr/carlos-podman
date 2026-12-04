@@ -1,0 +1,294 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 CARLOS Contributors
+# CARLOS front-door server blocks for the WAF container (OWASP CRS nginx image).
+#
+# Installed by the Ansible role and mounted read-only OVER the image's own
+# /etc/nginx/templates/conf.d/default.conf.template. At start-up the image's
+# entrypoint (20-envsubst-on-templates.sh) renders every template there into
+# /etc/nginx/conf.d/ with envsubst, which substitutes ONLY names present in
+# the container environment — the pod spec (carlos-waf.yaml.j2) plus the
+# image's ENV defaults — so nginx's own lower-case $variables below pass
+# through untouched. Mounting a replacement template is the documented way to
+# change the server blocks (modsecurity-crs-docker README: "You mount your
+# local file ... as the new template: /etc/nginx/templates/conf.d/
+# default.conf.template"); every other image template (cors, location_common,
+# proxy_backend_ssl, nginx.conf, the ModSecurity setup) and every entrypoint
+# step still runs as shipped. The http-level throttling zones these locations
+# use live in nginx-limits.conf, the security headers in nginx-headers.conf.
+#
+# What this file changes relative to the image's template:
+#   - throttled locations for the credential and API routes (Debian parity:
+#     debian/assets/nginx/carlos-emr.conf), plus the path-normalisation guard
+#     that keeps them from being bypassed;
+#   - /carlos/monitoring (JavaMelody) is refused at the edge;
+#   - a catch-all default TLS server drops requests for any other Host (444);
+#   - X-Forwarded-For carries ONLY the address nginx saw, never a client-
+#     supplied value, and the image's real_ip trust of X-Real-IP is not used;
+#   - the plain listener serves no application content and has no
+#     http->https redirect (it is not published; see below).
+#
+# IMAGE BUMPS: this replaces upstream's template wholesale, so a new
+# WAF_IMAGE's default.conf.template is NOT picked up. On every image bump,
+# diff the image's /etc/nginx/templates/conf.d/default.conf.template against
+# the version this file was written for (CRS 4.25.1-nginx-202607160307) and
+# carry over any change to the TLS/listen/proxy directives. Anything wrong
+# here fails loudly: nginx refuses to start, and the waf readiness gate and
+# `carlos-ctl check` report it.
+#
+# NO add_header in this file: nginx add_header does not inherit into a block
+# that declares its own, and the http-level security headers in
+# nginx-headers.conf must reach every response these blocks produce,
+# including the 400/404/429 answers below. (The image's own /healthz location
+# in includes/location_common.conf is the one exception, as before.)
+
+# Rendered from SERVER_TOKENS, exactly as the image's template did (see the
+# note in nginx-headers.conf about why it is not set there).
+server_tokens ${SERVER_TOKENS};
+
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+# --- TLS ---------------------------------------------------------------------
+# Declared at http level (inherited by both TLS servers) rather than inside
+# one server: a client that sends no SNI — e.g. a browser opened on
+# https://<bind-ip>/, which the self-signed certificate's IP SAN supports —
+# handshakes with the DEFAULT server, i.e. the catch-all below, and must get
+# the same certificate and protocol policy as the front door. Values are the
+# image's environment contract (SSL_PROTOCOLS/SSL_CIPHERS are pinned in the
+# pod spec).
+ssl_certificate     ${SSL_CERT_FILE};
+ssl_certificate_key ${SSL_CERT_KEY_FILE};
+ssl_session_timeout 1d;
+ssl_session_cache   shared:MozSSL:10m;
+ssl_session_tickets off;
+ssl_dhparam /etc/ssl/certs/dhparam-${SSL_DH_BITS}.pem;
+ssl_protocols ${SSL_PROTOCOLS};
+ssl_ciphers ${SSL_CIPHERS};
+ssl_prefer_server_ciphers ${SSL_PREFER_CIPHERS};
+ssl_stapling ${SSL_OCSP_STAPLING};
+ssl_stapling_verify ${SSL_OCSP_STAPLING};
+ssl_verify_client ${SSL_VERIFY};
+ssl_verify_depth ${SSL_VERIFY_DEPTH};
+
+# --- plain listener (in-pod only) ---------------------------------------------
+# PORT is NOT published (the pod spec publishes only SSL_PORT), so this
+# listener exists for the liveness probe, which only opens a TCP connection.
+# It serves no application content: the image's version proxied it straight
+# to the backend with none of the throttles below, which an edge-network peer
+# could have used as a side door. There is also no http->https redirect — the
+# image's redirect was built from the client-supplied Host, and nothing
+# reaches this port from outside the pod anyway (port 80 is not served at all;
+# in acme mode it belongs to certbot's transient listener).
+server {
+    listen ${PORT} default_server;
+    server_name _;
+
+    location / {
+        return 444;
+    }
+
+    # /healthz, the loopback-only stub_status, the 50x page (image include).
+    include includes/location_common.conf;
+}
+
+# --- catch-all TLS server -------------------------------------------------------
+# The DEFAULT server on the front-door port: a request whose Host is not one
+# of the front door's names (scanners walking IP space, DNS rebinding, a
+# forged Host aimed at absolute-URL generation) is closed without a response.
+# The front door's names are SERVER_NAME plus CARLOS_SERVER_ALIASES, which the
+# role renders from carlos_bind_ip (the self-signed certificate's IP SAN) and
+# carlos_waf_server_aliases. The certificate settings are inherited from http
+# level, so no-SNI clients still complete the handshake and are then routed by
+# their Host header.
+server {
+    listen ${SSL_PORT} ssl default_server;
+    server_name _;
+    return 444;
+}
+
+# --- the front door -----------------------------------------------------------
+server {
+    listen ${SSL_PORT} ssl;
+    server_name ${SERVER_NAME} ${CARLOS_SERVER_ALIASES};
+
+    # As the image's template: body limits are ModSecurity's
+    # (MODSEC_REQ_BODY_LIMIT, matching Tomcat's maxPostSize), not nginx's.
+    client_max_body_size 0;
+
+    # Image includes, kept so behavior outside the changes listed at the top
+    # is unchanged: the CORS headers on 403s, and (on the next line, which the
+    # image's 93-update-proxy-ssl-config.sh replaces with
+    # `include includes/proxy_backend_ssl.conf;` when PROXY_SSL=on) the TLS
+    # settings for the hop to Tomcat's 8443 connector.
+    include includes/cors.conf;
+    PROXY_SSL_CONFIG
+
+    # --- proxying (server level; every location below inherits it) ----------
+    # The image's includes/proxy_backend.conf, restated with ONE deliberate
+    # change and one omission:
+    #   X-Forwarded-For is SET to $remote_addr, not appended to with
+    #   $proxy_add_x_forwarded_for. Tomcat's RemoteIpValve trusts this WAF
+    #   (internalProxies 10/8) and walks the header right to left, skipping
+    #   trusted addresses. Under the rootless engine the address nginx sees is
+    #   itself a 10.x gateway (rootlessport rewrites the source), so with the
+    #   appended form the valve skipped it and took whatever the CLIENT had
+    #   put in X-Forwarded-For as the request's address: a forged source for
+    #   the PHI-access audit trail, the login lockout, login_local_ip and the
+    #   in-app rate limiter. A single value leaves the valve nothing to skip
+    #   into.
+    #   The image's real_ip directives (set_real_ip_from + real_ip_header
+    #   X-REAL-IP) are NOT used: with them a peer on the trusted address could
+    #   rewrite $remote_addr — the key of every throttling zone — from a
+    #   request header. $remote_addr here is always the TCP peer.
+    # No location below sets its own proxy_set_header, so all of these apply
+    # everywhere (nginx drops inherited proxy_set_header directives in a block
+    # that declares any of its own).
+    proxy_set_header Host $host;
+    proxy_set_header Proxy "";
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $connection_upgrade;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Forwarded-Port ${NGINX_X_FORWARDED_PORT};
+    proxy_set_header X-Forwarded-Proto ${NGINX_X_FORWARDED_PROTO};
+
+    proxy_http_version 1.1;
+    proxy_buffering off;
+    proxy_connect_timeout 60s;
+    proxy_read_timeout 36000s;
+    proxy_redirect off;
+    proxy_pass_header Authorization;
+
+    # --- path-normalisation guard (MUST stay the first regex location) -------
+    # nginx and Tomcat normalise in different orders: nginx percent-decodes and
+    # resolves `.`/`..` in one pass, THEN matches; Tomcat strips `;` path
+    # parameters FIRST, then decodes and normalises. Two shapes are therefore
+    # different paths to the two servers:
+    #   - a dot segment wearing a path parameter (`/carlos/.;x/login`) is not a
+    #     dot segment to nginx, which matches it literally, while Tomcat
+    #     collapses it and runs the login action;
+    #   - an EMPTY segment wearing one (`/carlos/;x/login`) is a segment named
+    #     `;x` to nginx, while Tomcat strips it to `//`, merges the slashes and
+    #     again runs /carlos/login.
+    # Either way the request fails every throttled and refused location below
+    # and falls through to `location /`. nginx has already resolved every
+    # legitimate dot segment and merged every `//` before matching, so either
+    # shape still present in $uri is hostile: reject the whole class. The first
+    # alternative is Debian's guard character for character; the second covers
+    # an install whose server.xml predates rejectSuspiciousURIs (the role does
+    # not overwrite an existing server.xml), since Tomcat with that attribute
+    # refuses both shapes on its side too. A path parameter on a non-empty
+    # segment (`login;jsessionid=...`, `file.;x`) does not match.
+    location ~ "(^|/)(\.{1,2};|;[^/]*/)" {
+        return 400;
+    }
+
+    # JavaMelody (net.bull.javamelody.MonitoringFilter, mapped on /* in the
+    # CARLOS WAR) answers on /carlos/monitoring. Older WARs served it behind
+    # container BASIC auth with system actions (GC, heap dump, session
+    # invalidation) enabled; current ones answer loopback callers only, which
+    # behind this WAF no request is. It is an operator tool, not a clinical
+    # one, and has no business on the internet-facing front door whichever WAR
+    # is deployed: refuse it here, case-insensitively and with path parameters
+    # on the context segment, so neither a password-guessing run against the
+    # BASIC realm nor an unpatched JavaMelody flaw is reachable from outside.
+    location ~* "^/carlos(;[^/]*)?/monitoring" {
+        return 404;
+    }
+
+    # SystemInfoService is a loopback-only liveness endpoint; the in-app
+    # LoopbackOnlyInInterceptor refuses it too, so neither gate is
+    # load-bearing alone (Debian parity). `\b` stops the match at the route
+    # name; `(;[^/]*)?` after each interior segment covers path-parameter
+    # variants Tomcat would still route.
+    location ~* "^/carlos(;[^/]*)?/ws(;[^/]*)?/SystemInfoService\b" {
+        return 404;
+    }
+
+    # --- credential routes: /login, /forcepasswordreset*, /mfa/loginMfa ------
+    # A request-rate ceiling that keeps a credential-stuffing run from turning
+    # into a JVM denial of service; the application's own account lockout and
+    # RateLimitFilter tiers still apply behind it. The regex is Debian's,
+    # character for character:
+    #   - `(;[^/]*)?` after `carlos` and after `mfa` covers Tomcat stripping a
+    #     path parameter from ANY segment (/carlos;jsessionid=x/login,
+    #     /carlos/mfa;x/loginMfa) — a request that escapes this block falls
+    #     through to `location /` with no limit;
+    #   - `~*` fails closed on case (a superset of what reaches the servlet);
+    #   - the trailing `[^/]*$` stops the leaf at the segment boundary, so the
+    #     login page's own assets (/carlos/loginResource/...) and the rest of
+    #     the MFA UI stay out of the budget;
+    #   - no trailing `/?`: /carlos/login/ resolves no Struts action.
+    # The regex is QUOTED because it contains `;`, nginx's statement
+    # terminator. limit_conn bounds how many slow-drip credential POSTs one
+    # address can hold open.
+    location ~* "^/carlos(;[^/]*)?/(login|forcepasswordreset|mfa(;[^/]*)?/loginMfa)[^/]*$" {
+        limit_req zone=carlos_login burst=20 nodelay;
+        limit_conn carlos_login_conn 12;
+        proxy_pass ${BACKEND};
+    }
+
+    # --- machine credential routes: SOAP LoginService, OAuth 1.0a token legs --
+    # Both unauthenticated OAuth legs: `initiate` (request token) and `token`
+    # (verifier -> access token, the short-secret leg). Separate request AND
+    # connection zones from the human login route: an integration and the
+    # clinic's browsers often share one egress address, and a connection slot
+    # is held for the life of the request.
+    location ~* "^/carlos(;[^/]*)?/ws(;[^/]*)?/(LoginService|oauth(;[^/]*)?/(initiate|token))\b" {
+        limit_req zone=carlos_wsauth burst=20 nodelay;
+        limit_conn carlos_wsauth_conn 12;
+        proxy_pass ${BACKEND};
+    }
+
+    # --- OAuth data API and consent page -------------------------------------
+    # /ws/services refuses a call without a valid signed access token, and
+    # every refusal is an audit write; the consent page renders for anyone
+    # holding a request token. A more generous zone of their own and no
+    # connection ceiling (an integration may run several workers).
+    location ~* "^/carlos(;[^/]*)?/ws(;[^/]*)?/(services|oauth(;[^/]*)?/authorize)\b" {
+        limit_req zone=carlos_wsapi burst=40 nodelay;
+        proxy_pass ${BACKEND};
+    }
+
+    # --- SOAP token revocation: /carlos/ws/rs/soapTokens ----------------------
+    # Part of the session REST API, but with a zone of its own so the rest of
+    # /ws/rs from the same address cannot use up the budget an administrator
+    # needs to revoke a stolen token. Must stay BEFORE the /ws/rs block below
+    # (first matching regex location wins); a path that misses it still falls
+    # into that block, so it is never unthrottled.
+    location ~* "^/carlos(;[^/]*)?/ws(;[^/]*)?/rs(;[^/]*)?/soapTokens(;[^/]*)?(/|$)" {
+        limit_req zone=carlos_wsrevoke burst=20 nodelay;
+        proxy_pass ${BACKEND};
+    }
+
+    # --- session REST API: /carlos/ws/rs/ -------------------------------------
+    # Called by the browser UI itself, so its zone is the most generous one —
+    # a flood backstop, not a working limit. Must stay BEFORE the SOAP
+    # catch-all below (nginx takes the first matching regex location).
+    location ~* "^/carlos(;[^/]*)?/ws(;[^/]*)?/rs(;[^/]*)?(/|$)" {
+        limit_req zone=carlos_wsrest burst=200 nodelay;
+        proxy_pass ${BACKEND};
+    }
+
+    # --- every other SOAP service under /carlos/ws/ ---------------------------
+    # The WSS4J services (/ws/DemographicService, /ws/ScheduleService, ...),
+    # each call carrying a UsernameToken the server verifies — and anything
+    # else CXF serves under /ws that the routes above do not name. Last of the
+    # /ws blocks on purpose: it is the catch-all for the prefix.
+    location ~* "^/carlos(;[^/]*)?/ws(;[^/]*)?(/|$)" {
+        limit_req zone=carlos_wssoap burst=40 nodelay;
+        proxy_pass ${BACKEND};
+    }
+
+    # Everything else — the clinical application — is NOT throttled here (see
+    # nginx-limits.conf for why); RateLimitFilter's global flood backstop in
+    # the app still applies.
+    location / {
+        proxy_pass ${BACKEND};
+    }
+
+    # /healthz, the loopback-only stub_status, the 50x page (image include).
+    include includes/location_common.conf;
+}

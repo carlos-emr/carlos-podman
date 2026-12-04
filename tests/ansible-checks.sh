@@ -437,6 +437,42 @@ elif ! grep -q "placeholder 'emr.example.ca'" "$WORK/acmehost-run.log"; then
     fail=1
 fi
 
+echo "==> config safety asserts: front-door aliases and rate-limit mode"
+# The same fake key as the other legs, encoded here rather than pasted.
+fd_test_key=$(printf '%s' 'test-encryption-key-32-bytes-b64!!' | base64)
+# carlos_waf_server_aliases lands verbatim on the WAF's nginx server_name line
+# (through CARLOS_SERVER_ALIASES), so anything but a plain name must refuse
+# before it can inject nginx syntax; RateLimitFilter silently treats an
+# unknown mode as log-only, so a typo must refuse rather than unthrottle.
+for leg in alias mode; do
+    if [[ "$leg" == alias ]]; then
+        bad='"carlos_waf_server_aliases": ["emr.example.ca; return 200"]'
+        want="nothing else is valid on an nginx server_name line"
+    else
+        bad='"carlos_rate_limit_mode": "enforcing"'
+        want="must be enforce"
+    fi
+    cat > "$WORK/fd-$leg-vars.json" <<OVR
+{
+  "carlos_emr_home": "$WORK/check-prefix/emr",
+  "carlos_db_root_password": "test-root-pw",
+  "carlos_encryption_secret_key": "$fd_test_key",
+  $bad,
+  "ansible_python_interpreter": "$(command -v python3)"
+}
+OVR
+    if PATH="$ROOT/tests/stubs:$PATH" ANSIBLE_ROLES_PATH="$ROOT/ansible/roles" \
+            ansible-playbook -i "$badprov_inv" -e "@$WORK/fd-$leg-vars.json" \
+            --check "$PLAY" > "$WORK/fd-$leg-run.log" 2>&1; then
+        echo "FAIL: a bad front-door $leg value was NOT refused"
+        fail=1
+    elif ! grep -q "$want" "$WORK/fd-$leg-run.log"; then
+        echo "FAIL: playbook failed but not on the front-door $leg assert"
+        tail -20 "$WORK/fd-$leg-run.log"
+        fail=1
+    fi
+done
+
 echo "==> config safety asserts: obs credential rejects curl/TOML-hostile chars (M8)"
 # An obs password with a double quote silently corrupted the TOML/curl config
 # it renders into; the playbook must refuse it before host mutation.
@@ -1016,6 +1052,578 @@ if ! grep -q 'zeroDateTimeBehavior=convertToNull&' "$WORK/pin-knobs/carlos.prope
     echo "FAIL: carlos_jdbc_zero_date=convertToNull did not reach the JDBC URL"
     fail=1
 fi
+
+echo "==> front door: in-app limiter on and log-only, no local-IP prefix, WAF files wired"
+# The rendered override file must turn the in-app limiter on in detect mode
+# (log only). Under the rootless engine every client reaches CARLOS from one
+# address, so an enforcing tier would let anyone who can reach the front door
+# use up the clinic's allowance and have its own requests refused. An
+# explicit line here beats the WAR's enforcing default. No login_local_ip
+# prefix or application-level proxy trust (Tomcat's RemoteIpValve is the one
+# trust point).
+for want in '^WAF_RATE_LIMIT_ENABLED=true$' '^WAF_RATE_LIMIT_MODE=detect$' \
+            '^WAF_RATE_LIMIT_DEFAULT_REQUESTS=3000$' '^login_local_ip=$' \
+            '^WAF_TRUSTED_PROXY_IPS=$' '^WAF_TRUSTED_PROXY_CIDRS=$'; do
+    if ! grep -qE "$want" "$WORK/pin-fresh/carlos.properties"; then
+        echo "FAIL: the default carlos.properties lacks $want"
+        fail=1
+    fi
+done
+# Each knob reaches the file when set away from its default.
+pin_render "$WORK/pin-enforce" "$WORK/pin-enforce/emr" \
+    -e carlos_rate_limit_mode=enforce -e carlos_rate_limit_enabled=false
+if ! grep -q '^WAF_RATE_LIMIT_MODE=enforce$' "$WORK/pin-enforce/carlos.properties" || \
+   ! grep -q '^WAF_RATE_LIMIT_ENABLED=false$' "$WORK/pin-enforce/carlos.properties"; then
+    echo "FAIL: carlos_rate_limit_mode/enabled did not reach carlos.properties"
+    fail=1
+fi
+mkdir -p "$WORK/render-alias"
+overrides "$WORK/render-alias" true
+ANSIBLE_ROLES_PATH="$ROOT/ansible/roles" \
+    ansible-playbook -i localhost, -e "@$WORK/overrides.json" \
+    -e '{"carlos_bind_ip": "0.0.0.0", "carlos_waf_server_aliases": ["emr2.example.ca", "emr.example.ca"]}' \
+    "$WORK/plays/render.yml" > /dev/null
+if ! python3 - "$WORK/render-on/carlos-waf.yaml" "$WORK/render-alias/carlos-waf.yaml" <<'PY'
+import sys, yaml
+fail = 0
+def waf(path):
+    pod = next(d for d in yaml.safe_load_all(open(path)) if d)
+    return next(c for c in pod["spec"]["containers"] if c["name"] == "waf")
+c = waf(sys.argv[1])
+env = {e["name"]: str(e["value"]) for e in c["env"]}
+mounts = {m["mountPath"]: m.get("subPath") for m in c["volumeMounts"]}
+expect = {
+    "CARLOS_SERVER_ALIASES": "127.0.0.1",  # BIND_IP is the cert's IP SAN
+    "MODSEC_REQ_BODY_NOFILES_LIMIT": "16777216",
+    # Debian's SecArgumentsLimit and allowed-method list (the image defaults
+    # are 1000 and GET HEAD POST OPTIONS, which refuses REST PUT/DELETE)
+    "MODSEC_ARGUMENTS_LIMIT": "2000",
+    "ALLOWED_METHODS": "GET HEAD POST OPTIONS PUT DELETE PATCH",
+}
+for k, v in expect.items():
+    if env.get(k) != v:
+        print(f"FAIL: waf env {k}={env.get(k)!r}, want {v!r}"); fail = 1
+for refused in ("text/plain", "application/octet-stream"):
+    # octet-stream is admitted only by the CDS chunk rule in REQUEST-900
+    if refused in env.get("ALLOWED_REQUEST_CONTENT_TYPE", refused):
+        print(f"FAIL: ALLOWED_REQUEST_CONTENT_TYPE unset or admits {refused}"); fail = 1
+rules = "/opt/owasp-crs/rules/"
+for path, sub in (("/etc/nginx/templates/conf.d/default.conf.template", "default.conf.template"),
+                  ("/etc/nginx/conf.d/nginx-limits.conf", "nginx-limits.conf"),
+                  (rules + "REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf",
+                   "REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf"),
+                  (rules + "RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf",
+                   "RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf")):
+    if mounts.get(path) != sub:
+        print(f"FAIL: waf does not mount {sub} at {path}"); fail = 1
+# 0.0.0.0 is not a name anyone browses to; SERVER_NAME is never repeated.
+alias_env = {e["name"]: str(e["value"]) for e in waf(sys.argv[2])["env"]}
+if alias_env.get("CARLOS_SERVER_ALIASES") != "emr2.example.ca":
+    print(f"FAIL: aliases render {alias_env.get('CARLOS_SERVER_ALIASES')!r}, want 'emr2.example.ca'")
+    fail = 1
+sys.exit(fail)
+PY
+then
+    fail=1
+fi
+
+echo "==> upgrade advisory: a pre-throttling carlos.properties is flagged, never rewritten"
+# carlos.properties renders once; an install from the old template keeps
+# WAF_RATE_LIMIT_ENABLED=false / MODE=detect / login_local_ip=192.168, and
+# those explicit lines beat the WAR's enforcing defaults. The REAL advisory
+# tasks (tasks/properties_posture.yml, imported by instance.yml after its
+# probe) run here against such a file: they must name each finding, must not
+# echo the file (it holds the db password), and must leave it alone. The full
+# role cannot drive this: a pre-created conf tree trips check mode's owner
+# lookups for the throwaway service user. include_role (not import_tasks)
+# loads the role as the playbook does, filter_plugins included: the tasks read
+# the file through the role's carlos_properties_posture filter.
+posture_play="$WORK/plays/posture.yml"
+cat > "$posture_play" <<'YML'
+- hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - "{{ playbook_dir }}/../roles/carlos_podman/defaults/main.yml"
+    - "{{ playbook_dir }}/../roles/carlos_podman/vars/main.yml"
+  tasks:
+    # lockstep with tasks/instance.yml (the encryption-key migration probe)
+    - name: Probe the installed carlos.properties
+      ansible.builtin.stat:
+        path: "{{ carlos_conf_dir }}/carlos/carlos.properties"
+      register: _carlos_props_stat
+    - name: Read the installed carlos.properties
+      ansible.builtin.slurp:
+        src: "{{ carlos_conf_dir }}/carlos/carlos.properties"
+      register: _carlos_props_body
+      no_log: true
+      when: _carlos_props_stat.stat.exists | default(false)
+    - name: The role's own advisory tasks
+      ansible.builtin.include_role:
+        name: carlos_podman
+        tasks_from: properties_posture.yml
+YML
+posture_run() {  # posture_run <emr_home> <log> [extra -e args...]
+    local home="$1" log="$2"; shift 2
+    ANSIBLE_ROLES_PATH="$ROOT/ansible/roles" \
+        ansible-playbook -i localhost, -e "carlos_emr_home=$home" "$@" "$posture_play" > "$log" 2>&1
+}
+stale_props="$WORK/posture-stale/container/conf/carlos/carlos.properties"
+mkdir -p "$WORK/posture-stale/container/conf/carlos"
+cat > "$stale_props" <<'PROPS'
+db_password=stale-secret-must-not-print
+login_local_ip=192.168
+WAF_RATE_LIMIT_ENABLED=false
+WAF_RATE_LIMIT_MODE=detect
+PROPS
+stale_sum="$(sha256sum < "$stale_props")"
+if ! posture_run "$WORK/posture-stale" "$WORK/posture-stale.log"; then
+    echo "FAIL: the posture advisory aborted on a pre-throttling carlos.properties"
+    tail -20 "$WORK/posture-stale.log"
+    fail=1
+fi
+posture_findings=("(in-app limiter off)" "sets a non-empty login_local_ip")
+log_only_finding="(log only, never 429)"
+for want in "${posture_findings[@]}"; do
+    if ! grep -qF "$want" "$WORK/posture-stale.log"; then
+        echo "FAIL: the stale-posture advisory did not report: $want"
+        fail=1
+    fi
+done
+# Log-only is the role's default mode, so the stale file's MODE=detect is not
+# a finding until host_vars ask for enforce.
+if grep -qF "$log_only_finding" "$WORK/posture-stale.log"; then
+    echo "FAIL: the posture advisory flagged log-only mode, which is the role default"
+    fail=1
+fi
+posture_run "$WORK/posture-stale" "$WORK/posture-stale-enforce.log" \
+    -e carlos_rate_limit_mode=enforce || fail=1
+if ! grep -qF "$log_only_finding" "$WORK/posture-stale-enforce.log"; then
+    echo "FAIL: carlos_rate_limit_mode=enforce, but the advisory did not report the log-only file"
+    fail=1
+fi
+if grep -q "stale-secret-must-not-print" "$WORK/posture-stale.log"; then
+    echo "FAIL: the posture advisory echoed carlos.properties content (db password)"
+    fail=1
+fi
+if [[ "$(sha256sum < "$stale_props")" != "$stale_sum" ]]; then
+    echo "FAIL: the posture advisory modified the operator-owned carlos.properties"
+    fail=1
+fi
+# An operator who turned the limiter off ON PURPOSE (role knob) is not nagged
+# about it; the login_local_ip finding stands regardless.
+posture_run "$WORK/posture-stale" "$WORK/posture-optout.log" \
+    -e carlos_rate_limit_enabled=false || fail=1
+if grep -qF "in-app limiter off" "$WORK/posture-optout.log" || \
+   ! grep -qF "sets a non-empty login_local_ip" "$WORK/posture-optout.log"; then
+    echo "FAIL: the posture advisory ignored carlos_rate_limit_enabled=false"
+    fail=1
+fi
+# Silent on a file rendered from the current template, and on a fresh host:
+# neither a WARNING nor a NOTE under the role's defaults.
+mkdir -p "$WORK/posture-current/container/conf/carlos" "$WORK/posture-none"
+pin_render "$WORK/posture-render" "$WORK/posture-render/emr"
+cp "$WORK/posture-render/carlos.properties" "$WORK/posture-current/container/conf/carlos/"
+for home in posture-current posture-none; do
+    posture_run "$WORK/$home" "$WORK/$home.log" || fail=1
+    if grep -qE "WARNING:|NOTE:" "$WORK/$home.log"; then
+        echo "FAIL: the posture advisory fired on $home"
+        fail=1
+    fi
+done
+# CARLOS loads the file with java.util.Properties and then reads each value
+# its own way: `key value` and `key : value` lines count; only true/yes/on, in
+# any case, turn the limiter on; only `enforce`, in any case, answers 429.
+mkdir -p "$WORK/posture-variant/container/conf/carlos"
+cat > "$WORK/posture-variant/container/conf/carlos/carlos.properties" <<'PROPS'
+db_name=variant-canary-must-not-print
+login_local_ip 192.168
+WAF_RATE_LIMIT_ENABLED : FALSE
+WAF_RATE_LIMIT_MODE   Enforcing
+PROPS
+# host_vars ask for enforce here, so the mode line is read as well.
+posture_run "$WORK/posture-variant" "$WORK/posture-variant.log" \
+    -e carlos_rate_limit_mode=enforce || fail=1
+for want in "${posture_findings[@]}" "$log_only_finding"; do
+    if ! grep -qF "$want" "$WORK/posture-variant.log"; then
+        echo "FAIL: the advisory missed a line CARLOS honours: $want"
+        fail=1
+    fi
+done
+if grep -q "variant-canary-must-not-print" "$WORK/posture-variant.log"; then
+    echo "FAIL: the posture advisory echoed carlos.properties content"
+    fail=1
+fi
+# ...and no finding for lines CARLOS never applies: comments, a continuation
+# line, a duplicate the last one overrides, a login_local_ip with no prefix.
+mkdir -p "$WORK/posture-benign/container/conf/carlos"
+cat > "$WORK/posture-benign/container/conf/carlos/carlos.properties" <<'PROPS'
+# WAF_RATE_LIMIT_ENABLED=false
+! login_local_ip=192.168
+WAF_RATE_LIMIT_ENABLED=false
+WAF_RATE_LIMIT_ENABLED = On
+WAF_RATE_LIMIT_MODE=ENFORCE
+note=first line \
+    login_local_ip=10.89
+login_local_ip = ,
+PROPS
+posture_run "$WORK/posture-benign" "$WORK/posture-benign.log" \
+    -e carlos_rate_limit_mode=enforce || fail=1
+if grep -qF "WARNING:" "$WORK/posture-benign.log"; then
+    echo "FAIL: the advisory flagged a line CARLOS does not apply"
+    grep -F "WARNING:" "$WORK/posture-benign.log" | head -3
+    fail=1
+fi
+# Turning the limiter DOWN in host_vars reaches only a freshly rendered file;
+# on an existing install the advisory says the installed file still enforces,
+# and stays quiet on a fresh host, where the render applies the knob. detect
+# is the default mode, so a file rendered for enforce gets the note under the
+# role's defaults alone.
+mkdir -p "$WORK/posture-enforcing/container/conf/carlos"
+pin_render "$WORK/posture-render-enforce" "$WORK/posture-render-enforce/emr" \
+    -e carlos_rate_limit_mode=enforce
+cp "$WORK/posture-render-enforce/carlos.properties" "$WORK/posture-enforcing/container/conf/carlos/"
+posture_run "$WORK/posture-enforcing" "$WORK/posture-detect.log" || fail=1
+posture_run "$WORK/posture-current" "$WORK/posture-off.log" \
+    -e carlos_rate_limit_enabled=false || fail=1
+posture_run "$WORK/posture-none" "$WORK/posture-none-detect.log" || fail=1
+for pair in "posture-detect|carlos_rate_limit_mode is detect, but the installed file still enforces" \
+            "posture-off|carlos_rate_limit_enabled is false, but the installed file leaves the in-app limiter on"; do
+    if ! grep -qF "${pair#*|}" "$WORK/${pair%%|*}.log"; then
+        echo "FAIL: ${pair%%|*}: no note that host_vars did not reach the installed file"
+        fail=1
+    fi
+done
+if grep -qF "NOTE:" "$WORK/posture-none-detect.log"; then
+    echo "FAIL: the unapplied-knob note fired on a fresh host"
+    fail=1
+fi
+
+echo "==> WAF zone pair: each applied zone is declared exactly once, by its directive"
+# nginx reads default.conf.template, nginx-limits.conf and nginx-headers.conf
+# at http level, and each file installs force:false on its own. A kept
+# nginx-limits.conf that predates a zone the template now applies makes nginx
+# refuse the whole config ("zero size shared memory zone") at the next WAF
+# start, taking the front door down. The REAL task file runs here against
+# seeded install trees (the full role cannot drive a pre-created conf tree in
+# check mode; see the posture block above). It must refuse the mismatch, name
+# the zone, and leave the operator's files alone.
+zonepair_play="$WORK/plays/zonepair.yml"
+cat > "$zonepair_play" <<'YML'
+- hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - "{{ playbook_dir }}/../roles/carlos_podman/defaults/main.yml"
+    - "{{ playbook_dir }}/../roles/carlos_podman/vars/main.yml"
+  tasks:
+    - name: The role's own WAF zone-pair check
+      ansible.builtin.include_role:
+        name: carlos_podman
+        tasks_from: waf_zone_pair.yml
+YML
+zonepair_run() {  # zonepair_run <emr_home> <log>
+    ANSIBLE_ROLES_PATH="$ROOT/ansible/roles" \
+        ansible-playbook -i localhost, -e "carlos_emr_home=$1" "$zonepair_play" > "$2" 2>&1
+}
+zonepair_seed() {  # zonepair_seed <name> — an empty install tree; echoes its waf dir
+    mkdir -p "$WORK/$1/container/conf/waf"
+    echo "$WORK/$1/container/conf/waf"
+}
+shipped_limits="$ROOT/conf/waf/nginx-limits.conf"
+# 1. Refused: a kept limits file from before carlos_wsrevoke existed. The
+#    shipped template is the one the play would install next to it.
+zp_dir="$(zonepair_seed zonepair-stale)"
+grep -v 'zone=carlos_wsrevoke:' "$shipped_limits" > "$zp_dir/nginx-limits.conf"
+zp_sum="$(sha256sum < "$zp_dir/nginx-limits.conf")"
+if zonepair_run "$WORK/zonepair-stale" "$WORK/zonepair-stale.log"; then
+    echo "FAIL: a kept nginx-limits.conf without carlos_wsrevoke was NOT refused"
+    fail=1
+elif ! grep -qF "nothing declares the zone(s) carlos_wsrevoke, which" "$WORK/zonepair-stale.log"; then
+    echo "FAIL: the zone-pair refusal did not name the missing zone:"
+    tail -20 "$WORK/zonepair-stale.log"
+    fail=1
+# The WAF pod mounts the limits file, so the way out must replace it in place:
+# a file removed first is missing at any WAF restart before the play puts one
+# back, and nginx then cannot start. Taking the shipped file whole goes through
+# a staged copy that one mv swaps in, never a copy over the live file while
+# nginx-headers.conf still declares one of its zones (a restart between the two
+# edits would load a zone declared twice). The copy keeps the operator's own
+# declarations that the other two files still apply: without them the swap
+# leaves such a zone undeclared.
+elif ! grep -qF "waf/nginx-limits.conf.new" "$WORK/zonepair-stale.log" || \
+     ! grep -qF "Do not delete the limits file first" "$WORK/zonepair-stale.log" || \
+     ! grep -qF "that the shipped file lacks" "$WORK/zonepair-stale.log" || \
+     grep -qF "copy the shipped file over yours" "$WORK/zonepair-stale.log" || \
+     grep -qiF "remove that file" "$WORK/zonepair-stale.log"; then
+    echo "FAIL: the zone-pair refusal does not tell the operator to swap a staged limits file in place:"
+    tail -20 "$WORK/zonepair-stale.log"
+    fail=1
+fi
+if [[ "$(sha256sum < "$zp_dir/nginx-limits.conf")" != "$zp_sum" ]] || \
+   [[ -e "$zp_dir/default.conf.template" ]]; then
+    echo "FAIL: the zone-pair check wrote into the operator's WAF conf dir"
+    fail=1
+fi
+# 2. Refused: a commented-out declaration is not a declaration, and a kept
+#    template counts as the template (its own limit_conn zone is checked too).
+zp_dir="$(zonepair_seed zonepair-comment)"
+sed 's/^limit_conn_zone \(.*zone=carlos_login_conn:.*\)$/# limit_conn_zone \1/' \
+    "$shipped_limits" > "$zp_dir/nginx-limits.conf"
+cp "$ROOT/conf/waf/default.conf.template" "$zp_dir/"
+if zonepair_run "$WORK/zonepair-comment" "$WORK/zonepair-comment.log" || \
+   ! grep -qF "nothing declares the zone(s) carlos_login_conn, which" "$WORK/zonepair-comment.log"; then
+    echo "FAIL: a commented-out limit_conn_zone was taken as declared"
+    tail -20 "$WORK/zonepair-comment.log"
+    fail=1
+fi
+# 2b. Refused: nginx reads limit_req's parameters in any order, so a kept
+#     template that writes burst= before zone= still applies that zone.
+zp_dir="$(zonepair_seed zonepair-burstfirst)"
+grep -v 'zone=carlos_wsrevoke:' "$shipped_limits" > "$zp_dir/nginx-limits.conf"
+sed 's/limit_req zone=carlos_wsrevoke burst=20 nodelay;/limit_req burst=20 zone=carlos_wsrevoke nodelay;/' \
+    "$ROOT/conf/waf/default.conf.template" > "$zp_dir/default.conf.template"
+if ! grep -qF 'limit_req burst=20 zone=carlos_wsrevoke nodelay;' "$zp_dir/default.conf.template"; then
+    echo "FAIL: test setup: the shipped template no longer has the carlos_wsrevoke limit_req line"
+    fail=1
+elif zonepair_run "$WORK/zonepair-burstfirst" "$WORK/zonepair-burstfirst.log" || \
+   ! grep -qF "nothing declares the zone(s) carlos_wsrevoke, which" "$WORK/zonepair-burstfirst.log"; then
+    echo "FAIL: a burst-first limit_req naming an undeclared zone was NOT refused"
+    tail -20 "$WORK/zonepair-burstfirst.log"
+    fail=1
+fi
+# 2c. Refused: nginx strips the quotes from an argument before it looks the
+#     zone up, so a quoted limit_conn zone is applied like a bare one.
+zp_dir="$(zonepair_seed zonepair-quoted)"
+cp "$shipped_limits" "$zp_dir/nginx-limits.conf"
+sed "s/^\(\s*\)limit_conn carlos_login_conn 12;/&\n\1limit_conn \"site-conn\" 12;\n\1limit_conn 'site-conn2' 4;/" \
+    "$ROOT/conf/waf/default.conf.template" > "$zp_dir/default.conf.template"
+if ! grep -qF "limit_conn 'site-conn2' 4;" "$zp_dir/default.conf.template"; then
+    echo "FAIL: test setup: the quoted limit_conn lines were not added to the template"
+    fail=1
+elif zonepair_run "$WORK/zonepair-quoted" "$WORK/zonepair-quoted.log" || \
+   ! grep -qF "nothing declares the zone(s) site-conn, site-conn2, which" "$WORK/zonepair-quoted.log"; then
+    echo "FAIL: a quoted limit_conn naming an undeclared zone was NOT refused"
+    tail -20 "$WORK/zonepair-quoted.log"
+    fail=1
+fi
+# 2d. Refused: nginx binds a zone name to the directive that declares it, so a
+#     zone the template applies with limit_req but a kept file declares with
+#     limit_conn_zone (or the reverse) fails the config as surely as a missing
+#     declaration ("already declared for a different use").
+zp_dir="$(zonepair_seed zonepair-wrongtype)"
+sed -E 's/^limit_req_zone (\$binary_remote_addr zone=carlos_wsrevoke:10m) rate=1r\/s;$/limit_conn_zone \1;/' \
+    "$shipped_limits" > "$zp_dir/nginx-limits.conf"
+if ! grep -q '^limit_conn_zone \$binary_remote_addr zone=carlos_wsrevoke:10m;$' "$zp_dir/nginx-limits.conf"; then
+    echo "FAIL: test setup: carlos_wsrevoke was not redeclared with limit_conn_zone"
+    fail=1
+elif zonepair_run "$WORK/zonepair-wrongtype" "$WORK/zonepair-wrongtype.log" || \
+   ! grep -qF "the zone(s) carlos_wsrevoke are applied with limit_req, but declared only with limit_conn_zone" \
+       "$WORK/zonepair-wrongtype.log"; then
+    echo "FAIL: a limit_req zone declared with limit_conn_zone was NOT refused"
+    tail -20 "$WORK/zonepair-wrongtype.log"
+    fail=1
+fi
+zp_dir="$(zonepair_seed zonepair-wrongtype-conn)"
+sed -E 's/^limit_conn_zone (\$binary_remote_addr zone=carlos_login_conn:10m);$/limit_req_zone \1 rate=10r\/s;/' \
+    "$shipped_limits" > "$zp_dir/nginx-limits.conf"
+if ! grep -q '^limit_req_zone \$binary_remote_addr zone=carlos_login_conn:10m rate=10r/s;$' "$zp_dir/nginx-limits.conf"; then
+    echo "FAIL: test setup: carlos_login_conn was not redeclared with limit_req_zone"
+    fail=1
+elif zonepair_run "$WORK/zonepair-wrongtype-conn" "$WORK/zonepair-wrongtype-conn.log" || \
+   ! grep -qF "the zone(s) carlos_login_conn are applied with limit_conn, but declared only with limit_req_zone" \
+       "$WORK/zonepair-wrongtype-conn.log"; then
+    echo "FAIL: a limit_conn zone declared with limit_req_zone was NOT refused"
+    tail -20 "$WORK/zonepair-wrongtype-conn.log"
+    fail=1
+fi
+# 2e. Refused: nginx takes one declaration per zone name, whatever the
+#     directive ("is already bound to key"). An operator who moved a
+#     declaration into nginx-headers.conf and then took the advice above to
+#     copy the shipped limits file over theirs declares that zone twice.
+zp_dir="$(zonepair_seed zonepair-twice)"
+cp "$shipped_limits" "$zp_dir/nginx-limits.conf"
+{ cat "$ROOT/conf/waf/nginx-headers.conf"
+  echo 'limit_req_zone $binary_remote_addr zone=carlos_wsrevoke:10m rate=1r/s;'
+} > "$zp_dir/nginx-headers.conf"
+if zonepair_run "$WORK/zonepair-twice" "$WORK/zonepair-twice.log" || \
+   ! grep -qF "the zone(s) carlos_wsrevoke are declared more than once" "$WORK/zonepair-twice.log"; then
+    echo "FAIL: a zone declared in both http-level files was NOT refused"
+    tail -20 "$WORK/zonepair-twice.log"
+    fail=1
+elif ! grep -qF "exactly one declaration" "$WORK/zonepair-twice.log"; then
+    echo "FAIL: the duplicate-zone refusal does not say each zone takes exactly one declaration:"
+    tail -20 "$WORK/zonepair-twice.log"
+    fail=1
+fi
+# 2f. Refused: one name declared with both directives, even for a zone the
+#     template does not apply ("already declared for a different use").
+zp_dir="$(zonepair_seed zonepair-twotypes)"
+{ cat "$shipped_limits"
+  echo 'limit_req_zone $binary_remote_addr zone=site-extra:1m rate=5r/s;'
+  echo 'limit_conn_zone $binary_remote_addr zone=site-extra:1m;'
+} > "$zp_dir/nginx-limits.conf"
+if zonepair_run "$WORK/zonepair-twotypes" "$WORK/zonepair-twotypes.log" || \
+   ! grep -qF "the zone(s) site-extra are declared more than once" "$WORK/zonepair-twotypes.log"; then
+    echo "FAIL: a zone name declared with both limit_req_zone and limit_conn_zone was NOT refused"
+    tail -20 "$WORK/zonepair-twotypes.log"
+    fail=1
+fi
+# 2g. Refused: nginx compares zone names with their case, so SITE is not site.
+#     A template that applies both needs both declared; declaring site alone
+#     leaves SITE undeclared.
+zp_dir="$(zonepair_seed zonepair-case-missing)"
+{ cat "$shipped_limits"
+  echo 'limit_req_zone $binary_remote_addr zone=site:1m rate=5r/s;'
+} > "$zp_dir/nginx-limits.conf"
+sed 's/^\(\s*\)limit_req zone=carlos_wssoap burst=40 nodelay;/&\n\1limit_req zone=site burst=5;\n\1limit_req zone=SITE burst=5;/' \
+    "$ROOT/conf/waf/default.conf.template" > "$zp_dir/default.conf.template"
+if ! grep -q 'limit_req zone=SITE burst=5;' "$zp_dir/default.conf.template"; then
+    echo "FAIL: test setup: the site and SITE limit_req lines were not added to the template"
+    fail=1
+elif zonepair_run "$WORK/zonepair-case-missing" "$WORK/zonepair-case-missing.log" || \
+   ! grep -qF "nothing declares the zone(s) SITE, which" "$WORK/zonepair-case-missing.log"; then
+    echo "FAIL: an applied SITE zone with only site declared was NOT refused"
+    tail -20 "$WORK/zonepair-case-missing.log"
+    fail=1
+fi
+# 2h. Refused: SITE declared twice is a duplicate, even next to one site.
+zp_dir="$(zonepair_seed zonepair-case-twice)"
+{ cat "$shipped_limits"
+  echo 'limit_req_zone $binary_remote_addr zone=site:1m rate=5r/s;'
+  echo 'limit_req_zone $binary_remote_addr zone=SITE:1m rate=5r/s;'
+  echo 'limit_req_zone $binary_remote_addr zone=SITE:1m rate=5r/s;'
+} > "$zp_dir/nginx-limits.conf"
+if zonepair_run "$WORK/zonepair-case-twice" "$WORK/zonepair-case-twice.log" || \
+   ! grep -qF "the zone(s) SITE are declared more than once" "$WORK/zonepair-case-twice.log"; then
+    echo "FAIL: SITE declared twice next to one site was NOT refused"
+    tail -20 "$WORK/zonepair-case-twice.log"
+    fail=1
+fi
+# 2i. Refused: something at a zone file's path that cannot be read as a file
+#     (here a directory) is what the WAF pod would mount. The check must stop,
+#     not stand the shipped copy in for it and pass.
+zp_dir="$(zonepair_seed zonepair-unreadable)"
+mkdir "$zp_dir/nginx-limits.conf"
+if zonepair_run "$WORK/zonepair-unreadable" "$WORK/zonepair-unreadable.log" || \
+   ! grep -qF "waf/nginx-limits.conf is there, but this play cannot read it as a file" \
+       "$WORK/zonepair-unreadable.log"; then
+    echo "FAIL: an nginx-limits.conf path that cannot be read as a file was NOT refused"
+    tail -20 "$WORK/zonepair-unreadable.log"
+    fail=1
+fi
+# 2j. Refused: the http-level files apply zones too. At http level a limit_req
+#     applies its zone to every server, and that zone needs a declaration.
+zp_dir="$(zonepair_seed zonepair-http-apply)"
+{ cat "$ROOT/conf/waf/nginx-headers.conf"
+  echo 'limit_req zone=site-http burst=5;'
+} > "$zp_dir/nginx-headers.conf"
+if zonepair_run "$WORK/zonepair-http-apply" "$WORK/zonepair-http-apply.log" || \
+   ! grep -qF "nothing declares the zone(s) site-http, which" "$WORK/zonepair-http-apply.log"; then
+    echo "FAIL: a zone nginx-headers.conf applies at http level, declared nowhere, was NOT refused"
+    tail -20 "$WORK/zonepair-http-apply.log"
+    fail=1
+fi
+# 2k. Refused: nginx reads the template at http level too, so a declaration at
+#     its top counts, and next to the limits file's own it is a second one.
+zp_dir="$(zonepair_seed zonepair-template-twice)"
+{ echo 'limit_req_zone $binary_remote_addr zone=carlos_wsrevoke:10m rate=1r/s;'
+  cat "$ROOT/conf/waf/default.conf.template"
+} > "$zp_dir/default.conf.template"
+if zonepair_run "$WORK/zonepair-template-twice" "$WORK/zonepair-template-twice.log" || \
+   ! grep -qF "the zone(s) carlos_wsrevoke are declared more than once" \
+       "$WORK/zonepair-template-twice.log"; then
+    echo "FAIL: a zone declared in both the template and the limits file was NOT refused"
+    tail -20 "$WORK/zonepair-template-twice.log"
+    fail=1
+fi
+# 2l. Refused: a file nginx cannot read at all (here a quote left open) fails
+#     the whole config, zones or not. The refusal names the file and gives
+#     nginx's own error.
+zp_dir="$(zonepair_seed zonepair-syntax)"
+{ cat "$ROOT/conf/waf/nginx-headers.conf"
+  echo 'add_header X-Site "unclosed;'
+} > "$zp_dir/nginx-headers.conf"
+if zonepair_run "$WORK/zonepair-syntax" "$WORK/zonepair-syntax.log" || \
+   ! grep -qF "nginx would not read waf/nginx-headers.conf: unexpected end of file, expecting" \
+       "$WORK/zonepair-syntax.log"; then
+    echo "FAIL: an nginx-headers.conf that nginx cannot read was NOT refused"
+    tail -20 "$WORK/zonepair-syntax.log"
+    fail=1
+fi
+# 3. Accepted: a fresh host (nothing installed: the shipped pair), an operator
+#    who retuned rates and added a zone of their own, one who moved a
+#    declaration into nginx-headers.conf (also http level, also in conf.d), one
+#    who wrote rate= before zone= in every declaration (nginx reads them in any
+#    order after the key), one whose own zone name has a hyphen, one who
+#    declares and applies both site and SITE (two zones to nginx), one whose
+#    keys carry a '#' or a ';' (text to nginx inside quotes, and a '#' inside a
+#    word) next to a comment straight after a ';', and one whose template
+#    declares the zone it applies (the template is read at http level too).
+zonepair_seed zonepair-fresh > /dev/null
+zp_dir="$(zonepair_seed zonepair-reordered)"
+sed -E 's/^(limit_req_zone \$binary_remote_addr) (zone=[^ ]+) (rate=[^;]+);/\1 \3 \2;/' \
+    "$shipped_limits" > "$zp_dir/nginx-limits.conf"
+if ! grep -q '^limit_req_zone \$binary_remote_addr rate=10r/s zone=carlos_login:10m;' "$zp_dir/nginx-limits.conf"; then
+    echo "FAIL: test setup: the reordered declarations were not produced from the shipped file"
+    fail=1
+fi
+zp_dir="$(zonepair_seed zonepair-hyphen)"
+{ cat "$shipped_limits"
+  echo 'limit_req_zone $binary_remote_addr zone=site-extra:1m rate=5r/s;'
+} > "$zp_dir/nginx-limits.conf"
+sed 's/^\(\s*\)limit_req zone=carlos_wssoap burst=40 nodelay;/&\n\1limit_req zone=site-extra burst=5;/' \
+    "$ROOT/conf/waf/default.conf.template" > "$zp_dir/default.conf.template"
+if ! grep -q 'limit_req zone=site-extra burst=5;' "$zp_dir/default.conf.template"; then
+    echo "FAIL: test setup: the site-extra limit_req line was not added to the template"
+    fail=1
+fi
+zp_dir="$(zonepair_seed zonepair-case)"
+{ cat "$shipped_limits"
+  echo 'limit_req_zone $binary_remote_addr zone=site:1m rate=5r/s;'
+  echo 'limit_req_zone $binary_remote_addr zone=SITE:1m rate=5r/s;'
+} > "$zp_dir/nginx-limits.conf"
+sed 's/^\(\s*\)limit_req zone=carlos_wssoap burst=40 nodelay;/&\n\1limit_req zone=site burst=5;\n\1limit_req zone=SITE burst=5;/' \
+    "$ROOT/conf/waf/default.conf.template" > "$zp_dir/default.conf.template"
+if ! grep -q 'limit_req zone=SITE burst=5;' "$zp_dir/default.conf.template"; then
+    echo "FAIL: test setup: the site and SITE limit_req lines were not added to the template"
+    fail=1
+fi
+zp_dir="$(zonepair_seed zonepair-quoted-hash)"
+{ grep -vE 'zone=carlos_(login|wsauth|wsapi):' "$shipped_limits"
+  echo 'limit_req_zone "$binary_remote_addr#$server_name" zone=carlos_login:10m rate=10r/s;'
+  echo 'limit_req_zone $binary_remote_addr#$server_name zone=carlos_wsauth:10m rate=10r/s;'
+  echo "limit_req_zone '\$binary_remote_addr;\$server_name' zone=carlos_wsapi:10m rate=20r/s;# limit_req_zone \$binary_remote_addr zone=carlos_login:10m rate=10r/s;"
+} > "$zp_dir/nginx-limits.conf"
+if ! grep -qF "limit_req_zone '\$binary_remote_addr;\$server_name' zone=carlos_wsapi:" "$zp_dir/nginx-limits.conf"; then
+    echo "FAIL: test setup: the quoted-key declarations were not written"
+    fail=1
+fi
+zp_dir="$(zonepair_seed zonepair-template-declares)"
+{ echo 'limit_req_zone $binary_remote_addr zone=site-tpl:1m rate=5r/s;'
+  sed 's/^\(\s*\)limit_req zone=carlos_wssoap burst=40 nodelay;/&\n\1limit_req zone=site-tpl burst=5;/' \
+      "$ROOT/conf/waf/default.conf.template"
+} > "$zp_dir/default.conf.template"
+if ! grep -q 'limit_req zone=site-tpl burst=5;' "$zp_dir/default.conf.template"; then
+    echo "FAIL: test setup: the site-tpl limit_req line was not added to the template"
+    fail=1
+fi
+zp_dir="$(zonepair_seed zonepair-tuned)"
+sed 's/rate=1r\/s;/rate=2r\/s;/' "$shipped_limits" > "$zp_dir/nginx-limits.conf"
+echo 'limit_req_zone $binary_remote_addr zone=site_extra:1m rate=5r/s;' >> "$zp_dir/nginx-limits.conf"
+zp_dir="$(zonepair_seed zonepair-moved)"
+grep -v 'zone=carlos_wsrevoke:' "$shipped_limits" > "$zp_dir/nginx-limits.conf"
+{ cat "$ROOT/conf/waf/nginx-headers.conf"
+  echo 'limit_req_zone $binary_remote_addr zone=carlos_wsrevoke:10m rate=1r/s;'
+} > "$zp_dir/nginx-headers.conf"
+for home in zonepair-fresh zonepair-tuned zonepair-moved zonepair-reordered zonepair-hyphen zonepair-case \
+            zonepair-quoted-hash zonepair-template-declares; do
+    if ! zonepair_run "$WORK/$home" "$WORK/$home.log"; then
+        echo "FAIL: the zone-pair check refused a consistent pair ($home):"
+        tail -20 "$WORK/$home.log"
+        fail=1
+    fi
+done
 
 echo "==> vmalert rules: aggregated ingestion alert + memory/load coverage"
 # LogIngestionStalled must aggregate: VictoriaLogs exports the counter per

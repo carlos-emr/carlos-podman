@@ -166,6 +166,33 @@ carlos_waf_paranoia: 1
 # clinical workflow trips false positives.
 carlos_waf_anomaly_inbound: 5
 carlos_waf_anomaly_outbound: 4
+# Extra hostnames the front door answers to, besides carlos_server_name and
+# carlos_bind_ip (both accepted automatically, except carlos_bind_ip 0.0.0.0,
+# which is no name anyone browses to: with an any-address bind, list the
+# host's own addresses here). Every other Host header — scanners on the bare
+# IP of another interface, a DNS name you never configured, a forged Host —
+# gets the catch-all server's 444 (connection closed, no response).
+# Add a name here when clinicians reach the EMR by a second DNS name; the
+# certificate must cover it too. Plain names/addresses only (asserted).
+carlos_waf_server_aliases: []
+# CARLOS's in-app rate limiter (RateLimitFilter: WAF_RATE_LIMIT_* in
+# carlos.properties): on, but 'detect' (log only) rather than the WAR's own
+# 'enforce'. Under the rootless engine every client reaches CARLOS from one
+# edge-network address (README "Front-door throttling"), so each tier is one
+# budget shared by the clinic and anyone who can reach the front door. An
+# enforcing tier would let an outsider use it up and have the clinic's own
+# requests refused with 429 (31 /login POSTs a minute from outside refuse the
+# clinic's logins until the window turns over). The WAF's own zones refuse
+# floods either way. Set 'enforce' once client addresses are preserved, or the
+# front door is reachable only from the clinic LAN or VPN. The tier values
+# follow the WAR and are not knobs here. Both fill in carlos.properties only
+# when the play first renders it (operator-owned afterwards): on an existing
+# install set WAF_RATE_LIMIT_ENABLED / WAF_RATE_LIMIT_MODE in that file and
+# run carlos-ctl play. The play prints a WARNING when the installed file asks
+# for less than these knobs, and a NOTE when these knobs ask for less than
+# the file.
+carlos_rate_limit_enabled: true
+carlos_rate_limit_mode: detect
 # Host default-deny firewall (input policy drop + explicit allows). ON by
 # default: a PHI host should not depend on every operator remembering to add an
 # external firewall. When true the role renders a drop-policy input chain

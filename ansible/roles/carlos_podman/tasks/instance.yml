@@ -178,6 +178,16 @@
     - {path: "{{ carlos_secrets_private_dir }}", mode: "0700"}
     - {path: "{{ carlos_emr_home }}/build"}
 
+# --- WAF throttling zones: template and declarations must agree --------------------
+# The three WAF files install force:false, one at a time (below), so a newer
+# server template can land next to an older operator-owned nginx-limits.conf.
+# Read-only, and placed BEFORE the data adoption: a refusal here leaves the
+# document store where the running pod specs mount it, installs no WAF file
+# and re-renders no pod. Its own file so tests/ansible-checks.sh can drive the
+# real tasks.
+- name: Refuse a WAF server template that applies an undeclared throttling zone
+  ansible.builtin.import_tasks: waf_zone_pair.yml
+
 # --- data adoption (pre-existing EMR_HOME; no-ops on a fresh one) ------------------
 - name: Detect an OpenO-era document directory
   ansible.builtin.stat:
@@ -317,8 +327,11 @@
     - tomcat/logging.properties
     - drugref/server.xml
     - mariadb/zz-carlos.cnf
+    - waf/REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf
     - waf/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf
     - waf/nginx-headers.conf
+    - waf/nginx-limits.conf
+    - waf/default.conf.template
 
 # --- security-baseline drift detection (force:false means hardening updates
 #     do NOT auto-apply to an existing install; surface divergence so a
@@ -333,6 +346,9 @@
     - drugref/server.xml
     - mariadb/zz-carlos.cnf
     - waf/nginx-headers.conf
+    - waf/nginx-limits.conf
+    - waf/default.conf.template
+    - waf/REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf
     - waf/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf
   register: _carlos_sec_dst
   failed_when: false
@@ -358,8 +374,9 @@
       WARNING: {{ item.0.item }} on this host differs from the shipped hardened
       baseline. These files install with force:false (operator edits survive),
       so a security fix to TLS/connectors, the MariaDB loopback bind, or the
-      WAF headers/CRS exclusions is NOT auto-applied on upgrade. Review
-      conf/{{ item.0.item }} in the repo and reconcile by hand.
+      WAF headers/throttles/server blocks/CRS exclusions is NOT auto-applied
+      on upgrade. Review conf/{{ item.0.item }} in the repo and reconcile by
+      hand.
   loop: "{{ _carlos_sec_dst.results | zip(_carlos_sec_src.results) | list }}"
   loop_control:
     label: "{{ item.0.item }}"
@@ -661,6 +678,12 @@
     (_carlos_props_stat.stat.exists | default(false))
     and ((_carlos_props_body.content | default('') | b64decode)
          is not search('(?m)^\s*encryption\.util\.secret\.key\s*='))
+
+# --- front-door throttling / local-IP posture (operator-owned file, ADVISORY) ----
+# Reads the carlos.properties probed above; warns, never rewrites. Its own file
+# so tests/ansible-checks.sh can drive the real tasks against a stale file.
+- name: Flag a carlos.properties that predates the rate-limit and local-IP posture
+  ansible.builtin.import_tasks: properties_posture.yml
 
 - name: Render drugref2.properties (once)
   ansible.builtin.template:

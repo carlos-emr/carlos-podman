@@ -622,7 +622,7 @@ spec:
         - name: drugref-tmp
           mountPath: /drugref-tmp
 
-    # CARLOS webapp on Tomcat 11 / JDK 21. The WAR is baked into the image
+    # CARLOS webapp on Tomcat 11 / JDK 25. The WAR is baked into the image
     # (see Containerfile). Context path is /carlos; the image's ROOT app
     # redirects / -> /carlos/. Same base+fragment assembly as drugref;
     # CATALINA_OPTS points carlos_override_properties at the assembled tmpfs
@@ -719,7 +719,7 @@ spec:
           value: "{{ carlos_tz }}"
         - name: LOG_VERBOSITY
           value: "{{ carlos_log_verbosity }}"
-        # JDK 21: G1 is the default collector. carlos_override_properties is how
+        # JDK 25: G1 is the default collector. carlos_override_properties is how
         # CARLOS finds its properties file. GC logging goes to stdout (shipped
         # with everything else); only true diagnostic *artifacts* are files in
         # the mounted logs volume — heap dump + hs_err on crash, and a

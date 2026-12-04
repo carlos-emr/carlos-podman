@@ -16,7 +16,7 @@
 # the URL string, so a rebuild of the same branch ref can reuse a stale tarball
 # — `carlos-ctl build`/`rebuild` pass --no-cache by default (and warn on
 # non-SHA refs). Base images are pinned tag@digest (re-resolve with skopeo
-# when bumping the tag; digests resolved 2026-07).
+# when bumping the tag; digests resolved 2026-12, Tomcat 11.0.29).
 ARG DRUGREF_REF=master
 # WAR-artifact mode — same mechanism as the CARLOS Containerfile: when a
 # GitHub release publishes a prebuilt WAR (drugref2.war on current releases),
@@ -34,7 +34,7 @@ ARG DRUGREF_WAR_STAGE=build
 # unless redeclared (see the CARLOS Containerfile).
 ARG SOURCE_DATE_EPOCH=""
 
-FROM docker.io/library/maven:3.9-eclipse-temurin-21@sha256:2b4496088e7b80ae10a8c9f74e574ea21380325a006ec684532ad6bad5bc7273 AS build
+FROM docker.io/library/maven:3.9-eclipse-temurin-21@sha256:99e61abcff91a9b1333463bd8451fb18495d6eba9250ac66a338b518f8278320 AS build
 ARG DRUGREF_REF
 ARG SOURCE_DATE_EPOCH=""
 ENV TZ=UTC \
@@ -74,7 +74,7 @@ RUN --mount=type=cache,target=/root/.m2 \
 # `ADD <url>` is fetched by the BUILDER process on the host (host trust
 # store), so no extra-CA import is needed here. The sha256 check is
 # MANDATORY: a URL-fetched WAR is only trustworthy content-addressed.
-FROM docker.io/library/tomcat:11.0-jre21-temurin@sha256:c595b874e38743ad1204bce977fb12b07a3c6b3dd118bc9c1fa2616b7a78d544 AS download
+FROM docker.io/library/tomcat:11.0-jre21-temurin@sha256:c1258e93cb78a5676a9f3072a00a1e24e2670b75f2bce7a666c843e729ea9e91 AS download
 ARG DRUGREF_WAR_URL
 ARG DRUGREF_WAR_SHA256
 ADD ${DRUGREF_WAR_URL} /drugref2.war
@@ -87,7 +87,7 @@ FROM ${DRUGREF_WAR_STAGE} AS warsrc
 
 # DrugRef needs no JDK tools at runtime (unlike carlos, whose README JFR/jcmd
 # diagnostics require the JDK), so it runs on the smaller JRE image.
-FROM docker.io/library/tomcat:11.0-jre21-temurin@sha256:c595b874e38743ad1204bce977fb12b07a3c6b3dd118bc9c1fa2616b7a78d544
+FROM docker.io/library/tomcat:11.0-jre21-temurin@sha256:c1258e93cb78a5676a9f3072a00a1e24e2670b75f2bce7a666c843e729ea9e91
 ENV TZ=UTC
 # Serve only /drugref2, guarded loopback-only by an EXTERNAL context
 # descriptor (below) — exactly right inside the pod's shared network
