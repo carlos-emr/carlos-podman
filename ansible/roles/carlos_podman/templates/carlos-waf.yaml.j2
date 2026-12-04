@@ -231,6 +231,17 @@ spec:
         # of multipart uploads are bounded by MODSEC_REQ_BODY_LIMIT above.
         - name: MODSEC_REQ_BODY_NOFILES_LIMIT
           value: "16777216"
+        # How many arguments (query plus body) ModSecurity parses per request:
+        # 2000, Debian's SecArgumentsLimit (main.conf), where the image
+        # default is the ModSecurity-recommended 1000. The image renders the
+        # same number into its rule 200007, which answers 400 to a request
+        # that reaches it rather than inspect only the first N arguments, so
+        # this is a hard ceiling on the fields one form post can carry. Debian
+        # states the reason beside the CRS argument limits it leaves unset
+        # (crs-overrides.conf): CARLOS e-forms legitimately post hundreds of
+        # fields, so the real ceilings are the body-size limits above.
+        - name: MODSEC_ARGUMENTS_LIMIT
+          value: "2000"
         # The request content types the CRS accepts (rule 900220 via the
         # image's 95-configure-rules.sh), pinned to Debian's list
         # (crs-overrides.conf, id 10130) so an image bump cannot widen it.
@@ -239,11 +250,23 @@ spec:
         # body, and no front-door workflow posts it (the logout-broadcast and
         # note-lock beacons post form-encoded or empty bodies). Debian dropped
         # it for that reason; if an endpoint ever needs it, scope an exception
-        # to that route in RESPONSE-999 rather than allowing it everywhere.
+        # to that route in REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf rather
+        # than allowing it everywhere. application/octet-stream is absent for
+        # the same reason and has exactly one such exception there: the CDS
+        # import's chunk upload (POST /carlos/form/cdsUpload?operation=chunk).
         # Also absent relative to the CRS default: multipart/related and the
         # cloudevents types, which nothing in CARLOS posts.
         - name: ALLOWED_REQUEST_CONTENT_TYPE
           value: "|application/x-www-form-urlencoded| |multipart/form-data| |text/xml| |application/xml| |application/soap+xml| |application/json|"
+        # The HTTP methods CRS rule 911100 lets through (rule 900200), pinned
+        # to Debian's list (crs-overrides.conf, id 10110). The CRS default,
+        # GET HEAD POST OPTIONS, refuses the REST API's PUT and DELETE
+        # (/carlos/ws/rs and /carlos/ws/services: demographics, pharmacies,
+        # eForms, demographic merge, SOAP tokens). No CARLOS endpoint declares
+        # PATCH today; it is listed so both deployments share one policy.
+        # TRACE and CONNECT stay out.
+        - name: ALLOWED_METHODS
+          value: "GET HEAD POST OPTIONS PUT DELETE PATCH"
         # Log to container stdout/stderr -> host journald -> logcollect. The
         # collector splits this container's stream by journal PRIORITY into
         # waf-access (stdout) and waf-error (stderr). The full ModSecurity audit
@@ -316,7 +339,15 @@ spec:
           readOnly: true
         # The nginx image keeps the CRS tree at /opt/owasp-crs (and symlinks
         # /etc/modsecurity.d/owasp-crs -> /opt/owasp-crs) — mount the site
-        # exclusions at the real path, not through the symlink.
+        # exclusions at the real path, not through the symlink. The image
+        # includes rules/*.conf after crs-setup.conf in name order, so
+        # REQUEST-900 (request-keyed rules such as the CDS chunk exception)
+        # runs before every CRS rule and RESPONSE-999 (SecRuleUpdateTarget*)
+        # after all of them are defined.
+        - name: waf-conf
+          mountPath: /opt/owasp-crs/rules/REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf
+          subPath: REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf
+          readOnly: true
         - name: waf-conf
           mountPath: /opt/owasp-crs/rules/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf
           subPath: RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf

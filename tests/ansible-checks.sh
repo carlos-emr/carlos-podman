@@ -1090,14 +1090,25 @@ mounts = {m["mountPath"]: m.get("subPath") for m in c["volumeMounts"]}
 expect = {
     "CARLOS_SERVER_ALIASES": "127.0.0.1",  # BIND_IP is the cert's IP SAN
     "MODSEC_REQ_BODY_NOFILES_LIMIT": "16777216",
+    # Debian's SecArgumentsLimit and allowed-method list (the image defaults
+    # are 1000 and GET HEAD POST OPTIONS, which refuses REST PUT/DELETE)
+    "MODSEC_ARGUMENTS_LIMIT": "2000",
+    "ALLOWED_METHODS": "GET HEAD POST OPTIONS PUT DELETE PATCH",
 }
 for k, v in expect.items():
     if env.get(k) != v:
         print(f"FAIL: waf env {k}={env.get(k)!r}, want {v!r}"); fail = 1
-if "text/plain" in env.get("ALLOWED_REQUEST_CONTENT_TYPE", "text/plain"):
-    print("FAIL: ALLOWED_REQUEST_CONTENT_TYPE unset or admits text/plain"); fail = 1
+for refused in ("text/plain", "application/octet-stream"):
+    # octet-stream is admitted only by the CDS chunk rule in REQUEST-900
+    if refused in env.get("ALLOWED_REQUEST_CONTENT_TYPE", refused):
+        print(f"FAIL: ALLOWED_REQUEST_CONTENT_TYPE unset or admits {refused}"); fail = 1
+rules = "/opt/owasp-crs/rules/"
 for path, sub in (("/etc/nginx/templates/conf.d/default.conf.template", "default.conf.template"),
-                  ("/etc/nginx/conf.d/nginx-limits.conf", "nginx-limits.conf")):
+                  ("/etc/nginx/conf.d/nginx-limits.conf", "nginx-limits.conf"),
+                  (rules + "REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf",
+                   "REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf"),
+                  (rules + "RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf",
+                   "RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf")):
     if mounts.get(path) != sub:
         print(f"FAIL: waf does not mount {sub} at {path}"); fail = 1
 # 0.0.0.0 is not a name anyone browses to; SERVER_NAME is never repeated.
@@ -1111,7 +1122,7 @@ then
     fail=1
 fi
 
-echo "==> upgrade advisory: a pre-F-18 carlos.properties is flagged, never rewritten"
+echo "==> upgrade advisory: a pre-throttling carlos.properties is flagged, never rewritten"
 # carlos.properties renders once; an install from the old template keeps
 # WAF_RATE_LIMIT_ENABLED=false / MODE=detect / login_local_ip=192.168, and
 # those explicit lines beat the WAR's enforcing defaults. The REAL advisory
@@ -1158,7 +1169,7 @@ WAF_RATE_LIMIT_MODE=detect
 PROPS
 stale_sum="$(sha256sum < "$stale_props")"
 if ! posture_run "$WORK/posture-stale" "$WORK/posture-stale.log"; then
-    echo "FAIL: the posture advisory aborted on a pre-F-18 carlos.properties"
+    echo "FAIL: the posture advisory aborted on a pre-throttling carlos.properties"
     tail -20 "$WORK/posture-stale.log"
     fail=1
 fi

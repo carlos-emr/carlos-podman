@@ -317,6 +317,7 @@
     - tomcat/logging.properties
     - drugref/server.xml
     - mariadb/zz-carlos.cnf
+    - waf/REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf
     - waf/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf
     - waf/nginx-headers.conf
     - waf/nginx-limits.conf
@@ -337,6 +338,7 @@
     - waf/nginx-headers.conf
     - waf/nginx-limits.conf
     - waf/default.conf.template
+    - waf/REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf
     - waf/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf
   register: _carlos_sec_dst
   failed_when: false

@@ -124,10 +124,12 @@ Files:
   (Tomcat **11** — the old OpenO-era `server.xml` targets an older Tomcat),
   `tomcat/context.xml` (SameSite=Lax session cookie), `tomcat/logging.properties`
   (console-only JULI shared by both Tomcats), `drugref/server.xml` (connector
-  on 8180, shutdown port disabled), `drugref/drugref2-context.xml` (baked
+  on 8180 with `rejectSuspiciousURIs`, shutdown port disabled),
+  `drugref/drugref2-context.xml` (baked
   into the DrugRef image), `mariadb/zz-carlos.cnf` (`innodb_page_size=32K`
   kept to match existing data; binlog + loopback bind), and the WAF tuning
-  files `waf/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf` +
+  files `waf/REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf`,
+  `waf/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf` +
   `waf/nginx-headers.conf`
 - `scripts/dev-setup.sh` — helper for the QUICKSTART dev walk-through:
   automates the instance directory layout, verbatim conf copies, and the
@@ -1261,7 +1263,8 @@ refuses, at the edge:
   `/..;x/`, `/;x/`): 400. Such a path would otherwise miss every throttled
   location yet still reach the route in Tomcat. Tomcat's
   `rejectSuspiciousURIs`, now set on both connectors in
-  `conf/tomcat/server.xml`, refuses the same shapes on its side, plus `%2e`
+  `conf/tomcat/server.xml` and on DrugRef's connector in
+  `conf/drugref/server.xml`, refuses the same shapes on its side, plus `%2e`
   dot segments and encoded control characters or `/`.
 - Any `Host` other than `carlos_server_name`, `carlos_bind_ip` or an entry
   in `carlos_waf_server_aliases`: the catch-all default server closes the
@@ -1357,19 +1360,47 @@ podman's development branch also documents `rootlessport` itself keeping
 remote TCP client addresses when nft or iptables is present. As of 2026-12
 no released podman does this.
 
-**Request bodies and CRS exclusions.** These settings follow the Debian
-package:
+**Request bodies, methods and CRS exclusions.** These settings follow the
+Debian package (`debian/assets/modsecurity/` in carlos-emr/carlos):
 
 - **Body size.** `MODSEC_REQ_BODY_NOFILES_LIMIT` is 16 MB. The image default
   of 128 KB, with Reject, returned 413 for an eForm with signature images or
   a long letter.
+- **Argument count.** `MODSEC_ARGUMENTS_LIMIT` is 2000, Debian's
+  `SecArgumentsLimit`; the image default is 1000. The image applies the same
+  number to rule 200007, which answers **400** to a request with that many
+  arguments (query plus body) rather than inspect only part of it. CARLOS
+  forms post hundreds of fields.
+- **Methods.** `ALLOWED_METHODS` is Debian's list: `GET HEAD POST OPTIONS
+  PUT DELETE PATCH`. The CRS default leaves out PUT and DELETE, so CRS rule
+  911100 refused the REST API's updates and deletions (demographics,
+  pharmacies, eForms, demographic merge, SOAP tokens under `/carlos/ws/rs`
+  and `/carlos/ws/services`). No CARLOS endpoint declares PATCH today; it is
+  listed so both deployments share one policy. TRACE and CONNECT stay out.
 - **Content types.** The accepted types are pinned to form-encoded,
-  multipart/form-data, XML, SOAP and JSON. `text/plain` is deliberately
-  refused: ModSecurity has no body parser for it, so the CRS argument rules
-  would inspect nothing in such a body, and nothing in CARLOS posts it.
+  multipart/form-data, XML, SOAP and JSON. `text/plain` and
+  `application/octet-stream` are refused: ModSecurity has no body parser for
+  either, so the CRS argument rules would inspect nothing in such a body.
+- **The CDS chunk upload.** The CDS import sends each file as raw
+  `application/octet-stream` chunks. `REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf`
+  admits that type for one transaction only when every selector of Debian's
+  rule matches. The request must be a `POST` to exactly
+  `/carlos/form/cdsUpload` with one `operation=chunk` query parameter, a
+  single `Content-Type: application/octet-stream`, and no `;` or `%` in the
+  raw URI. The rule removes no CRS rule. Such a chunk over 16 MiB gets 413,
+  whether it declares its length or not; the upload service's own cap
+  (default 4 MiB) still applies behind it. Without this rule CRS rule 920420
+  refused every chunk, and no CDS import could be uploaded through the front
+  door.
 - **CRS exclusions.** `RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf` exempts
   `ARGS:CSRF-TOKEN` and the exact `JSESSIONID` cookie from the SQLi/XSS rule
   groups.
+
+The two rule files are mounted into the image's `/opt/owasp-crs/rules/`,
+which it loads after `crs-setup.conf` in file-name order: `REQUEST-900`
+before every CRS rule, `RESPONSE-999` after all of them. Rule ids are
+Debian's (10131 to 10133), so an audit-log entry names the same rule on both
+deployments.
 
 ## The observability pod is optional
 
@@ -1461,7 +1492,9 @@ same source and layout the upstream devcontainer uses
   own `META-INF/context.xml`: that in-WAR valve uses a
   `${…:127.0.0.1/32,::1/128}` placeholder default that RemoteCIDRValve
   cannot parse (it splits `allow` on commas before property substitution —
-  the upstream devcontainer overrides it for the same reason).
+  the upstream devcontainer overrides it for the same reason). The
+  connector also sets `rejectSuspiciousURIs="true"`, as the CARLOS
+  connectors do (see [Front-door throttling](#front-door-throttling)).
 - The playbook renders `drugref2.properties` once (operator-owned) to
   `$EMR_HOME/container/conf/drugref/drugref2.properties` (read by the
   `drugref-init` initContainer and assembled into the `drugref-config` tmpfs
@@ -2493,20 +2526,24 @@ Behavior changes an existing install should review before/after pulling:
 - **Front-door throttling and the client address** (see
   [Front-door throttling](#front-door-throttling)):
   - **WAF files land automatically.** The new WAF files
-    (`conf/waf/default.conf.template`, `conf/waf/nginx-limits.conf`) and the
+    (`conf/waf/default.conf.template`, `conf/waf/nginx-limits.conf`,
+    `conf/waf/REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf`) and the
     re-rendered WAF pod spec reach existing installs on the next play.
-  - **Four changes need merging by hand.** These files are operator-owned
+  - **Five changes need merging by hand.** These files are operator-owned
     and not overwritten:
     - `rejectSuspiciousURIs` in `conf/tomcat/server.xml`;
+    - `rejectSuspiciousURIs` in `conf/drugref/server.xml`;
     - the CSRF-TOKEN/JSESSIONID exclusions in
       `conf/waf/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf`;
     - the `Rate Limiting` block of `carlos.properties`;
     - the empty `login_local_ip` in `carlos.properties`.
 
-    The play prints a drift WARNING for the two conf files. For
+    The play prints a drift WARNING for the three conf files. For
     `carlos.properties` it warns when the installed file still has
     `WAF_RATE_LIMIT_ENABLED=false`, `WAF_RATE_LIMIT_MODE=detect` or a
-    non-empty `login_local_ip`.
+    non-empty `login_local_ip`. The DrugRef image bakes the new
+    `server.xml` as its default, but the installed copy is the one mounted
+    over it.
   - **Why `carlos.properties` matters.** The old template's explicit
     `WAF_RATE_LIMIT_ENABLED=false` and `login_local_ip=192.168` override
     the WAR's enforcing, empty defaults. Until you merge them, the in-app
@@ -2525,8 +2562,20 @@ Behavior changes an existing install should review before/after pulling:
     form-encoded, multipart/form-data, XML, SOAP and JSON bodies. The CRS
     default's `multipart/related` and cloudevents types are refused; nothing
     in CARLOS posts them.
-  - **Larger form bodies are accepted.** The image's 128 KB cap on
-    non-upload bodies is raised to 16 MB.
+  - **CDS imports upload through the front door.** The CDS chunk upload's
+    `application/octet-stream` body was refused (403, CRS rule 920420), so
+    no CDS file could be uploaded. It is now admitted on that one route
+    only, by the new `REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf`, which
+    lands with the next play like the other new WAF files.
+  - **REST updates and deletions pass the WAF.** PUT, DELETE and PATCH were
+    refused (403, CRS rule 911100) under the image's default method list.
+    REST clients that update or delete records through `/carlos/ws/rs` or
+    `/carlos/ws/services` now reach CARLOS, which still checks each call's
+    privileges.
+  - **Larger forms are accepted.** The image's 128 KB cap on non-upload
+    bodies is raised to 16 MB, and a request may now carry up to 1999
+    arguments (query plus body). The old limit refused 1000 or more with
+    400 (rule 200007); 2000 or more is still refused.
 
 ### Data-safety invariants
 
@@ -3380,7 +3429,9 @@ paranoia levels flag increasing amounts of *legitimate* clinical input
 false-positive rate against real patient care. Raise it per-install only
 after watching the `waf-error` log stream for what a level would block, and
 add targeted exclusions in
-`conf/waf/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf` (operator-owned)
+`conf/waf/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf` (operator-owned;
+rule-target updates) or, for request-keyed exceptions that must run before
+the CRS rules, `conf/waf/REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf`,
 rather than lowering the level globally. The security response headers on the
 app front door (HSTS, `X-Content-Type-Options`, `X-Frame-Options:
 SAMEORIGIN`, `Referrer-Policy`) live in `conf/waf/nginx-headers.conf`;

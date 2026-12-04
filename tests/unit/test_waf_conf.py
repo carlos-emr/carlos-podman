@@ -17,8 +17,11 @@ conf/tomcat/server.xml) and the templates that wire them in. They pin:
   are what make the address the rate limiters, the login lockout and the
   audit trail see non-spoofable;
 - the edges: the catch-all 444 server, the absence of a Host-built redirect,
-  rejectSuspiciousURIs on every Tomcat connector, the CRS exclusions and the
-  request body/content-type settings.
+  rejectSuspiciousURIs on every Tomcat connector (CARLOS and DrugRef), the
+  CRS exclusions and the request body/content-type settings;
+- the CRS policy the Debian package sets: the argument limit, the allowed
+  HTTP methods and the CDS chunk upload's octet-stream exception, whose
+  route/method/content-type scoping is evaluated against a request table.
 
 The behaviour itself was checked against the pinned image (nginx -t plus live
 requests) when these files were written; these tests keep the files from
@@ -31,6 +34,7 @@ import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+from urllib.parse import parse_qsl, unquote
 
 import pytest
 
@@ -39,7 +43,9 @@ WAF = ROOT / "conf" / "waf"
 TEMPLATE = WAF / "default.conf.template"
 LIMITS = WAF / "nginx-limits.conf"
 EXCLUSIONS = WAF / "RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf"
+BEFORE_CRS = WAF / "REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf"
 SERVER_XML = ROOT / "conf" / "tomcat" / "server.xml"
+DRUGREF_SERVER_XML = ROOT / "conf" / "drugref" / "server.xml"
 ROLE = ROOT / "ansible" / "roles" / "carlos_podman"
 WAF_POD = ROLE / "templates" / "carlos-waf.yaml.j2"
 PROPERTIES = ROLE / "templates" / "carlos.properties.j2"
@@ -424,9 +430,16 @@ def test_request_body_and_content_type_settings() -> None:
     assert "text/plain" not in types
 
 
-def test_every_tomcat_connector_rejects_suspicious_uris() -> None:
-    connectors = list(ET.parse(SERVER_XML).getroot().iter("Connector"))  # noqa: S314 — repo file
-    assert len(connectors) >= 2
+@pytest.mark.parametrize(
+    "server_xml,minimum",
+    [(SERVER_XML, 2), (DRUGREF_SERVER_XML, 1)],
+    ids=["carlos", "drugref"],
+)
+def test_every_tomcat_connector_rejects_suspicious_uris(server_xml: Path, minimum: int) -> None:
+    # The Debian package serves DrugRef from the same strict connector as
+    # CARLOS; here it has its own Tomcat, which must parse paths as strictly.
+    connectors = list(ET.parse(server_xml).getroot().iter("Connector"))  # noqa: S314 — repo file
+    assert len(connectors) >= minimum
     for c in connectors:
         assert c.get("rejectSuspiciousURIs") == "true", c.get("port")
         assert c.get("relaxedPathChars") is None, c.get("port")
@@ -447,3 +460,337 @@ def test_crs_exclusions_are_the_anchored_debian_ones() -> None:
     # cookie name would blind the groups to any cookie CONTAINING it.
     assert "OWASP_CSRFTOKEN" not in code
     assert "/JSESSIONID/" not in code
+
+
+# --- CRS policy: Debian parity ----------------------------------------------------
+def test_argument_limit_matches_debian() -> None:
+    # Debian main.conf: SecArgumentsLimit 2000, with rule 200007 refusing a
+    # body at that count. The image renders both from this one variable.
+    assert _pod_env("MODSEC_ARGUMENTS_LIMIT") == "2000"
+
+
+def test_allowed_methods_are_debians() -> None:
+    # Debian crs-overrides.conf, id 10110. CRS rule 911100 refuses the rest.
+    methods = _pod_env("ALLOWED_METHODS")
+    assert methods == "GET HEAD POST OPTIONS PUT DELETE PATCH"
+    assert not {"TRACE", "CONNECT"} & set(methods.split())
+
+
+# A small reader for the ModSecurity rule files: one statement per directive,
+# backslash continuations joined, chained SecRules grouped behind their head.
+_SECLANG_TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|\S+')
+
+
+class SecRule:
+    """One statement: a SecRule's target, operator and actions (else empty)."""
+
+    def __init__(self, words: List[str]) -> None:
+        self.directive = words[0]
+        self.target = self.operator = actions = ""
+        if self.directive == "SecRule":
+            self.target, self.operator = words[1], words[2]
+            actions = words[3] if len(words) > 3 else ""
+        elif self.directive == "SecAction":
+            actions = words[1]
+        self.actions = _split_actions(actions)
+
+    def action(self, name: str) -> List[str]:
+        return [v for k, v in self.actions if k == name and v is not None]
+
+    @property
+    def flags(self) -> List[str]:
+        return [k for k, v in self.actions if v is None]
+
+
+def _split_actions(text: str) -> List[Tuple[str, Optional[str]]]:
+    """`a,b:c,setvar:'x=y,z'` -> [(a, None), (b, c), (setvar, x=y,z)]."""
+    out: List[Tuple[str, Optional[str]]] = []
+    for m in re.finditer(r"\s*([a-zA-Z]+)(?::('(?:[^'\\]|\\.)*'|[^,]*))?\s*(?:,|$)", text):
+        value = m.group(2)
+        if value is not None and value.startswith("'"):
+            value = value[1:-1]
+        out.append((m.group(1), value))
+    return out
+
+
+def _rule_chains(path: Path) -> List[List[SecRule]]:
+    text = re.sub(r"\\\n\s*", " ", path.read_text(encoding="utf-8"))
+    chains: List[List[SecRule]] = []
+    open_chain = False
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        words = [w[1:-1] if w.startswith('"') else w for w in _SECLANG_TOKEN.findall(line)]
+        rule = SecRule(words)
+        if open_chain:
+            assert rule.directive == "SecRule", f"chain broken by {rule.directive}"
+            chains[-1].append(rule)
+        else:
+            chains.append([rule])
+        open_chain = "chain" in rule.flags
+    assert not open_chain, "the last chain is unterminated"
+    return chains
+
+
+def _selector(rule: SecRule) -> str:
+    """`TARGET OPERATOR`, as the rule file spells them."""
+    return f"{rule.target} {rule.operator}"
+
+
+def _chain(chains: List[List[SecRule]], rule_id: str) -> List[SecRule]:
+    found = [c for c in chains if c[0].action("id") == [rule_id]]
+    assert len(found) == 1, rule_id
+    return found[0]
+
+
+class OpaqueBody:
+    """A raw body of `size` bytes. The rules only ever take its length."""
+
+    def __init__(self, size: int) -> None:
+        self.size = size
+
+    def __len__(self) -> int:
+        return self.size
+
+
+# ModSecurity's view of one request, as the rules below read it.
+class Request:
+    def __init__(self, uri: str, method: str, headers: List[Tuple[str, str]], body: int) -> None:
+        path, _, query = uri.partition("?")
+        self.vars = {
+            "REQUEST_METHOD": [method],
+            "REQUEST_URI_RAW": [uri],
+            # libmodsecurity decodes the path for REQUEST_FILENAME
+            "REQUEST_FILENAME": [unquote(path)],
+            "REQUEST_BODY": [OpaqueBody(body)],
+        }
+        self.collections = {
+            # collection keys match case-insensitively
+            "ARGS_GET": [(k.lower(), v) for k, v in parse_qsl(query, keep_blank_values=True)],
+            "REQUEST_HEADERS": [(k.lower(), v) for k, v in headers],
+        }
+        self.tx: Dict[str, str] = {}
+
+    def values(self, target: str) -> list:
+        name, _, key = target.lstrip("&").partition(":")
+        if name == "TX":
+            found = [self.tx[key.lower()]] if key.lower() in self.tx else []
+        elif name in self.collections:
+            found = [v for k, v in self.collections[name] if k == key.lower()]
+        else:
+            found = self.vars[name]
+        return [str(len(found))] if target.startswith("&") else found
+
+
+def _transform(value, rule: SecRule) -> str:
+    for t in rule.action("t"):
+        if t == "lowercase":
+            value = value.lower()
+        elif t == "length":
+            value = str(len(value))
+        else:
+            assert t == "none", f"unmodelled transformation {t}"
+    assert isinstance(value, str), "a rule reads the raw body other than by its length"
+    return value
+
+
+def _operator_matches(operator: str, value: str) -> bool:
+    negated = operator.startswith("!")
+    name, _, arg = operator.lstrip("!").partition(" ")
+    if name == "@streq":
+        hit = value == arg
+    elif name == "@rx":
+        hit = re.search(arg, value) is not None
+    elif name == "@eq":
+        hit = int(value or 0) == int(arg)
+    elif name == "@gt":
+        hit = int(value or 0) > int(arg)
+    else:
+        raise AssertionError(f"unmodelled operator {name}")
+    return hit != negated
+
+
+def _apply(chain: List[SecRule], request: Request) -> Optional[str]:
+    """Run one chain. Returns the deny status when it fires, else None."""
+    for rule in chain:
+        values = [_transform(v, rule) for v in request.values(rule.target)]
+        if not any(_operator_matches(rule.operator, v) for v in values):
+            return None
+        for setvar in rule.action("setvar"):
+            name, _, value = setvar.partition("=")
+            # %{tx.name} macros expand to the transaction's current value
+            value = re.sub(r"%\{tx\.([a-z_]+)\}", lambda m: request.tx.get(m.group(1), ""), value)
+            request.tx[name.lower().split(".", 1)[1]] = value
+    head = chain[0]
+    return head.action("status")[0] if "deny" in head.flags else None
+
+
+ADMITTED = "admitted"
+OCTET = "application/octet-stream"
+MULTIPART = "multipart/form-data; boundary=b"
+CAP = 16 * 1024 * 1024  # the CDS upload service's absolute chunk maximum
+CHUNK = "/carlos/form/cdsUpload?operation=chunk&uploadId=u1&offset=0&bytes=4&sha256=0"
+
+
+def _waf_outcome(uri: str, method: str, headers: List[Tuple[str, str]], body: int) -> str:
+    """Phase 1 (900220 from the pod spec, REQUEST-900, CRS 920420), then phase 2."""
+    request = Request(uri, method, headers, body)
+    request.tx["allowed_request_content_type"] = _pod_env("ALLOWED_REQUEST_CONTENT_TYPE")
+    for chain in _rule_chains(BEFORE_CRS):
+        phase = chain[0].action("phase")
+        if chain[0].directive != "SecRule" or phase != ["1"]:
+            continue
+        status = _apply(chain, request)
+        if status:
+            return status
+    # CRS 920420: the media type, lowercased, must be |within| the list.
+    for value in request.values("REQUEST_HEADERS:Content-Type"):
+        mime = re.match(r"^[^;\s]+", value)
+        if mime and f"|{mime.group(0).lower()}|" not in request.tx["allowed_request_content_type"]:
+            return "920420"
+    for chain in _rule_chains(BEFORE_CRS):
+        if chain[0].directive == "SecRule" and chain[0].action("phase") == ["2"]:
+            status = _apply(chain, request)
+            if status:
+                return status
+    return ADMITTED
+
+
+def _chunk_post(
+    uri: str = CHUNK,
+    content_type: str = OCTET,
+    method: str = "POST",
+    body: int = 4,
+    chunked: bool = False,
+) -> dict:
+    headers = [("Content-Type", content_type)]
+    if not chunked:
+        headers.append(("Content-Length", str(body)))
+    return {"uri": uri, "method": method, "headers": headers, "body": body}
+
+
+# Each row: a request, then what the WAF does with it. Only the canonical
+# chunk POST may carry application/octet-stream; every near miss is refused
+# by 920420 exactly as before.
+CDS_CASES = [
+    ("chunk", _chunk_post(), ADMITTED),
+    ("chunk-type-case", _chunk_post(content_type="Application/Octet-Stream"), ADMITTED),
+    ("chunk-json-still-allowed", _chunk_post(content_type="application/json"), ADMITTED),
+    ("chunk-text-plain", _chunk_post(content_type="text/plain"), "920420"),
+    ("chunk-type-parameter", _chunk_post(content_type=OCTET + "; x=y"), "920420"),
+    ("elsewhere", _chunk_post(uri="/carlos/provider/x?operation=chunk"), "920420"),
+    ("other-operation", _chunk_post(uri="/carlos/form/cdsUpload?operation=begin"), "920420"),
+    ("no-operation", _chunk_post(uri="/carlos/form/cdsUpload"), "920420"),
+    ("two-operations", _chunk_post(uri=CHUNK + "&operation=chunk"), "920420"),
+    ("two-operations-case", _chunk_post(uri=CHUNK + "&OPERATION=finish"), "920420"),
+    ("put", _chunk_post(method="PUT"), "920420"),
+    ("get", _chunk_post(method="GET"), "920420"),
+    ("path-parameter", _chunk_post(uri=CHUNK.replace("cdsUpload", "cdsUpload;x=1")), "920420"),
+    ("session-in-path", _chunk_post(uri=CHUNK.replace("/form", ";jsessionid=1/form")), "920420"),
+    ("encoded-path", _chunk_post(uri=CHUNK.replace("cdsUpload", "cds%55pload")), "920420"),
+    ("encoded-operation", _chunk_post(uri=CHUNK.replace("=chunk", "=ch%75nk")), "920420"),
+    ("route-case", _chunk_post(uri=CHUNK.replace("cdsUpload", "CDSUPLOAD")), "920420"),
+    ("route-suffix", _chunk_post(uri=CHUNK.replace("cdsUpload", "cdsUploadX")), "920420"),
+    ("double-slash", _chunk_post(uri="/" + CHUNK), "920420"),
+    # the size guards: 16 MiB is the Java upload service's own maximum
+    ("chunk-at-cap", _chunk_post(body=CAP), ADMITTED),
+    ("chunk-over-cap", _chunk_post(body=CAP + 1), "413"),
+    ("chunked-at-cap", _chunk_post(body=CAP, chunked=True), ADMITTED),
+    ("chunked-over-cap", _chunk_post(body=CAP + 1, chunked=True), "413"),
+    # a scanned document (multipart file part) is not held to the chunk cap
+    (
+        "document-upload",
+        _chunk_post(uri="/carlos/x", content_type=MULTIPART, body=CAP + 1),
+        ADMITTED,
+    ),
+]
+
+
+@pytest.mark.parametrize("case,expected", [c[1:] for c in CDS_CASES], ids=[c[0] for c in CDS_CASES])
+def test_cds_chunk_octet_stream_exception_is_exactly_scoped(case: dict, expected: str) -> None:
+    assert _waf_outcome(case["uri"], case["method"], case["headers"], case["body"]) == expected
+
+
+def test_cds_chunk_exception_with_two_content_types_is_refused() -> None:
+    headers = [("Content-Type", OCTET), ("Content-Type", OCTET)]
+    assert _waf_outcome(CHUNK, "POST", headers, 4) == "920420"
+
+
+def test_cds_chunk_exception_is_debians_rule() -> None:
+    chains = _rule_chains(BEFORE_CRS)
+    head, *links = _chain(chains, "10131")
+    # Debian crs-overrides.conf, ids 10131-10133, selector for selector.
+    assert [_selector(r) for r in [head, *links]] == [
+        "REQUEST_FILENAME @streq /carlos/form/cdsUpload",
+        "REQUEST_URI_RAW @rx ^/carlos/form/cdsUpload(?:[;?]|$)",
+        "REQUEST_URI_RAW !@rx [;%]",
+        "REQUEST_METHOD @streq POST",
+        "&ARGS_GET:operation @eq 1",
+        "ARGS_GET:operation @streq chunk",
+        "&REQUEST_HEADERS:Content-Type @eq 1",
+        "REQUEST_HEADERS:Content-Type @streq application/octet-stream",
+    ]
+    assert head.action("phase") == ["1"]
+    assert {"pass", "nolog"} <= set(head.flags)
+    assert "deny" not in head.flags
+    # Transaction-scoped: the flag and the widened list live in TX only.
+    setvars = links[-1].action("setvar")
+    assert "tx.carlos_cds_binary_chunk=1" in setvars
+    widened = [s for s in setvars if s.startswith("tx.allowed_request_content_type=")]
+    # Appended to the list 900220 set from the pod spec, never restated.
+    assert widened == [
+        "tx.allowed_request_content_type="
+        "%{tx.allowed_request_content_type} |application/octet-stream|"
+    ]
+    for rule_id, phase, size_selector in (
+        ("10132", "1", f"REQUEST_HEADERS:Content-Length @gt {CAP}"),
+        ("10133", "2", f"REQUEST_BODY @gt {CAP}"),
+    ):
+        guard = _chain(chains, rule_id)
+        assert [_selector(r) for r in guard] == ["TX:carlos_cds_binary_chunk @eq 1", size_selector]
+        assert guard[0].action("phase") == [phase]
+        assert "deny" in guard[0].flags and guard[0].action("status") == ["413"]
+    assert _chain(chains, "10133")[1].action("t") == ["none", "length"]
+
+
+def test_before_crs_file_removes_no_crs_rule() -> None:
+    # The exception widens one transaction's content-type list. It must never
+    # switch a CRS rule off: 920420 and every other target stay inspected.
+    code = " ".join(
+        line
+        for line in BEFORE_CRS.read_text(encoding="utf-8").splitlines()
+        if not line.lstrip().startswith("#")
+    )
+    assert "ctl:" not in code
+    assert "SecRuleRemove" not in code
+    assert "SecRuleUpdateTarget" not in code
+    # The global list stays without it.
+    assert "application/octet-stream" not in _pod_env("ALLOWED_REQUEST_CONTENT_TYPE")
+
+
+def test_local_rule_ids_are_unique_and_in_the_local_range() -> None:
+    ids: List[int] = []
+    for path in (BEFORE_CRS, EXCLUSIONS):
+        ids += [int(i) for i in re.findall(r"\bid:'?(\d+)", path.read_text(encoding="utf-8"))]
+    assert len(ids) == len(set(ids)), ids
+    # 1-99,999 is reserved for local rules: the image's own modsecurity.conf
+    # uses 200000-200007 and the CRS owns 900,000-999,999.
+    assert all(1 <= i <= 99_999 for i in ids), ids
+
+
+def test_crs_rule_files_are_mounted_where_the_crs_loads_them() -> None:
+    # The image includes /opt/owasp-crs/rules/*.conf after crs-setup.conf, in
+    # name order: REQUEST-900 runs before REQUEST-901-INITIALIZATION and
+    # 920420, RESPONSE-999 after every CRS rule is defined.
+    pod = WAF_POD.read_text(encoding="utf-8")
+    for name in (BEFORE_CRS.name, EXCLUSIONS.name):
+        assert re.search(
+            rf"mountPath: /opt/owasp-crs/rules/{re.escape(name)}\n"
+            rf"\s+subPath: {re.escape(name)}\n\s+readOnly: true",
+            pod,
+        ), name
+    assert sorted([BEFORE_CRS.name, "REQUEST-901-INITIALIZATION.conf"])[0] == BEFORE_CRS.name
+    tasks = INSTANCE_TASKS.read_text(encoding="utf-8")
+    # installed AND drift-checked
+    assert len(re.findall(rf"(?m)^\s+- waf/{re.escape(BEFORE_CRS.name)}$", tasks)) == 2

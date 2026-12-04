@@ -35,9 +35,19 @@
          control (the in-WAR valve default is un-parseable per
          drugref2-context.xml, so a failed external-descriptor mount would
          otherwise leave DrugRef exposed on the pod network). -->
+    <!-- rejectSuspiciousURIs="true" (Tomcat 11 Connector attribute, default
+         false; this image's Tomcat 11.0.29 has it) answers 400 to the URI
+         shapes the Servlet 6.1 specification calls suspicious, checked on the
+         raw request URI before path parameters are stripped: an empty or dot
+         segment carrying a path parameter (/drugref2/;x/..., /.;x/, /..;x/),
+         a dot segment spelled with %2e, and a %-encoded control character or
+         %2F in any segment. Set as on both CARLOS connectors (conf/tomcat/
+         server.xml): the Debian package serves DrugRef from that same strict
+         connector, and no DrugRef URL takes any of these shapes. -->
     <Connector port="8180" protocol="HTTP/1.1"
                address="127.0.0.1"
                connectionTimeout="20000"
+               rejectSuspiciousURIs="true"
                redirectPort="8443"/>
 
     <Engine name="Catalina" defaultHost="localhost">
