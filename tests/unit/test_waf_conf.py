@@ -931,9 +931,12 @@ SQLI = "1' OR '1'='1' --"
 XSS = "<script>alert(1)</script>"
 TOKEN_CASES = [
     ("csrfguard-token", _named(_token_shaped(32)), TOKEN_EXEMPT),
-    # TokenLength is an overlay knob: a last group shorter than four is valid
-    ("other-token-length", _named(_token_shaped(30)), TOKEN_EXEMPT),
-    ("one-group", _named(_token_shaped(4)), TOKEN_EXEMPT),
+    # Only the WAR's TokenLength: no other length is a token it issued
+    ("one-character-short", _named(_token_shaped(31)), INSPECTED),
+    ("one-character-long", _named(_token_shaped(33)), INSPECTED),
+    ("one-group-short", _named(_token_shaped(28)), INSPECTED),
+    ("one-group-long", _named(_token_shaped(36)), INSPECTED),
+    ("one-group", _named(_token_shaped(4)), INSPECTED),
     ("sqli", _named(SQLI), INSPECTED),
     ("xss", _named(XSS), INSPECTED),
     ("lowercase", _named(_token_shaped(32).lower()), INSPECTED),
@@ -975,7 +978,7 @@ def test_csrf_token_gate_reads_the_query_string_too(method: str) -> None:
 def test_csrf_token_gate_rules() -> None:
     chains = _rule_chains(BEFORE_CRS)
     (shape,) = _chain(chains, "10150")
-    assert _selector(shape) == r"ARGS:CSRF-TOKEN !@rx \A(?:[A-Z0-9]{4}-)*[A-Z0-9]{1,4}\z"
+    assert _selector(shape) == r"ARGS:CSRF-TOKEN !@rx \A(?:[A-Z0-9]{4}-){7}[A-Z0-9]{4}\z"
     assert shape.action("setvar") == ["tx.carlos_csrf_token_unexpected=1"]
     head, link = _chain(chains, "10151")
     assert [_selector(r) for r in (head, link)] == [

@@ -1414,22 +1414,23 @@ Debian package (`debian/assets/modsecurity/` in carlos-emr/carlos):
 - **CRS exclusions.** `RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf` exempts
   the exact `JSESSIONID` cookie from the SQLi/XSS rule groups, as Debian
   does.
-- **The CSRF token.** CSRFGuard's token (`CSRF-TOKEN`) is upper-case letters
-  and digits in dash-separated groups of four. From paranoia 3 its dashes
-  score as SQL characters (CRS 942431/942432); at paranoia 4 they refuse
-  every form POST. Debian exempts the argument from the SQLi/XSS groups at
-  configuration time, which covers any value on every route. CSRFGuard checks
-  the token only on POST, PUT, DELETE and PATCH, and not on `/ws/…`, `/login`,
-  `/index` or `/logout`, so on a GET a payload in `CSRF-TOKEN` reached the
-  application uninspected. Here `REQUEST-900` (rules 10150 and 10151)
-  exempts it for one request, and only when every `CSRF-TOKEN` value has the
-  token's shape. Any other value is inspected like any other argument.
+- **The CSRF token.** CSRFGuard's token (`CSRF-TOKEN`) is 32 upper-case
+  letters and digits in eight dash-separated groups of four. From paranoia 3
+  its dashes score as SQL characters (CRS 942431/942432); at paranoia 4 they
+  refuse every form POST. Earlier Debian packages exempted the argument from
+  the SQLi/XSS groups at configuration time, which covers any value on every
+  route. CSRFGuard checks the token only on POST, PUT, DELETE and PATCH, and
+  not on `/ws/…`, `/login`, `/index` or `/logout`, so on a GET a payload in
+  `CSRF-TOKEN` reached the application uninspected. Here `REQUEST-900`
+  (rules 10150 and 10151) exempts it for one request, and only when every
+  `CSRF-TOKEN` value has exactly the token's shape. Any other value, another
+  length included, is inspected like any other argument.
 
 The two rule files are mounted into the image's `/opt/owasp-crs/rules/`,
 which it loads after `crs-setup.conf` in file-name order: `REQUEST-900`
 before every CRS rule, `RESPONSE-999` after all of them. The CDS rule ids are
-Debian's (10131 to 10133), so an audit-log entry names the same rule on both
-deployments; 10150 and 10151 exist only here.
+Debian's (10131 to 10133), and so are the token's (10150 and 10151), so an
+audit-log entry names the same rule on both deployments.
 
 ## The observability pod is optional
 
