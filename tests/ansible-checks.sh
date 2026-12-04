@@ -1313,8 +1313,7 @@ zp_sum="$(sha256sum < "$zp_dir/nginx-limits.conf")"
 if zonepair_run "$WORK/zonepair-stale" "$WORK/zonepair-stale.log"; then
     echo "FAIL: a kept nginx-limits.conf without carlos_wsrevoke was NOT refused"
     fail=1
-elif ! grep -qF "carlos_wsrevoke" "$WORK/zonepair-stale.log" || \
-     ! grep -qF "declares no such zone" "$WORK/zonepair-stale.log"; then
+elif ! grep -qF "applies the zone(s) carlos_wsrevoke, but neither" "$WORK/zonepair-stale.log"; then
     echo "FAIL: the zone-pair refusal did not name the missing zone:"
     tail -20 "$WORK/zonepair-stale.log"
     fail=1
@@ -1331,7 +1330,7 @@ sed 's/^limit_conn_zone \(.*zone=carlos_login_conn:.*\)$/# limit_conn_zone \1/' 
     "$shipped_limits" > "$zp_dir/nginx-limits.conf"
 cp "$ROOT/conf/waf/default.conf.template" "$zp_dir/"
 if zonepair_run "$WORK/zonepair-comment" "$WORK/zonepair-comment.log" || \
-   ! grep -qF "carlos_login_conn" "$WORK/zonepair-comment.log"; then
+   ! grep -qF "applies the zone(s) carlos_login_conn, but neither" "$WORK/zonepair-comment.log"; then
     echo "FAIL: a commented-out limit_conn_zone was taken as declared"
     tail -20 "$WORK/zonepair-comment.log"
     fail=1
