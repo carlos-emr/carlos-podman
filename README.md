@@ -1268,8 +1268,7 @@ the same page, also stops every token at once, but only while the date stays:
 the tokens are not deleted. Before you clear the date or move it later, change
 the password or revoke the tokens, or wait the 24 hours after which every token
 lapses. A future expiry date stops nothing until it arrives. The same template
-also
-refuses, at the edge:
+also refuses, at the edge:
 
 - `/carlos/monitoring` (JavaMelody) and `/carlos/ws/SystemInfoService`: 404.
   Current WARs answer JavaMelody only to in-pod loopback callers anyway.
@@ -1298,10 +1297,15 @@ the WAR's own tiers, each counted per address over a fixed 60-second window.
 renders `carlos.properties`; on an existing install, edit the lines there.
 The tiers:
 
-- 3000 requests overall, static assets included;
+- 3000 requests overall, static assets included; a request to a route below
+  must pass both this and its route's own tier, except SOAP token revocation;
 - 30 to `/login`, `/mfa/…` and `/ws/LoginService`;
 - 10 to `/forcepasswordreset` and to `/forcepasswordresetSubmit`;
 - 60 to `/ws/oauth/…`, and 30 to each lab upload route;
+- 30 to `/ws/rs/soapTokens` (SOAP token revocation), counted on that tier
+  alone (`WAF_RATE_LIMIT_INDEPENDENT_PATHS`): it takes nothing from the 3000
+  and is still served once they are used up, so an administrator can revoke a
+  token while the token, or the clinic's other traffic, has spent them;
 - 1200 to the rest of `/ws/…`.
 
 Excess requests get 429 with `Retry-After`. `login_local_ip` is now empty.

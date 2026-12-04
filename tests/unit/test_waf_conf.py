@@ -417,6 +417,9 @@ def test_in_app_rate_limits_match_the_war_defaults() -> None:
         "/lab/CMLlabUpload=30/60,/lab/newLabUpload=30/60,/ws/rs/soapTokens=30/60,"
         "/ws/=1200/60"
     )
+    # Revocation is counted on its own tier alone, so the address's other traffic
+    # cannot use up the global allowance and have the app refuse it.
+    assert value("WAF_RATE_LIMIT_INDEPENDENT_PATHS") == "/ws/rs/soapTokens"
     # Loopback only: in-pod probes. Never the pod network the WAF comes from.
     assert value("WAF_RATE_LIMIT_EXEMPT_IPS") == "127.0.0.1,::1,0:0:0:0:0:0:0:1"
 
