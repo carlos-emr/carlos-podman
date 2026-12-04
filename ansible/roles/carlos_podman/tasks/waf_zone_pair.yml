@@ -75,7 +75,10 @@
     _declared: >-
       {{ _http | regex_findall('\blimit_(?:req|conn)_zone\s[^;]*?\bzone=([^\s;:\x22\x27]+):')
          | unique }}
-    _missing: "{{ _applied | difference(_declared) }}"
+    # `difference` goes through a Python set, so its order follows the
+    # per-process string hash seed; sort so the message names zones the same
+    # way on every run.
+    _missing: "{{ _applied | difference(_declared) | sort }}"
   ansible.builtin.assert:
     that: _missing | length == 0
     quiet: true
