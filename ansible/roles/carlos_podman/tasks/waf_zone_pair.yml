@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 CARLOS Contributors
-# Refuse WAF files that would make nginx refuse its whole config at the next
-# WAF start: a throttling zone applied but never declared, declared twice or
-# declared by the other module's directive, or a file nginx cannot read at
-# all. Imported by instance.yml BEFORE the document-store adoption, before the
-# verbatim conf files are installed and before any pod spec is re-rendered.
+# Refuse WAF files that would keep the WAF from starting at its next start: a
+# throttling zone applied but never declared, declared twice or declared by the
+# other module's directive, a file whose text nginx cannot parse, or a mounted
+# file the WAF's own unprivileged user cannot read. Imported by instance.yml
+# BEFORE the document-store adoption, before the verbatim conf files are
+# installed and before any pod spec is re-rendered.
 #
 # nginx reads default.conf.template (rendered into /etc/nginx/conf.d),
 # nginx-limits.conf and nginx-headers.conf (mounted there) at http level, so
@@ -37,7 +38,20 @@
 # quoted key is text, and a commented-out declaration is none), declarations
 # only outside every block, applications at http, server and location level,
 # and zone names with their case, as nginx compares them: SITE and site are two
-# zones. A file nginx would refuse to read stops the play with nginx's error.
+# zones. A file whose text nginx would refuse stops the play with nginx's error.
+#
+# The play reads these files as root, so its own read proves only that each is
+# a file. The WAF runs as the image's unprivileged nginx user in the pod's
+# rootless user namespace, where neither root nor the service user (the owners
+# the install step and the ownership sweep give these files) is its own: it
+# reads a file they own through the permission granted to others alone. So a
+# mounted WAF file owned by root or the service user, in root's group or the
+# service user's primary group, that others may not read stops the play: the
+# WAF could not read it (nginx -t: "open() ... failed (13: Permission
+# denied)"). The play installs each one 0644, but a copy made under a
+# restrictive umask is 0640 or 0600. A file whose owner or group is anyone
+# else may have been mapped to the WAF's user on purpose, which the play cannot
+# check without the image's uid, so it is only warned about.
 ---
 - name: Find the installed WAF server template and zone files (if any)
   ansible.builtin.stat:
@@ -83,6 +97,70 @@
   loop_control:
     label: "{{ item.item.item }}"
 
+- name: Find the WAF files the WAF pod mounts, as the WAF would read them
+  ansible.builtin.stat:
+    path: "{{ carlos_conf_dir }}/{{ item }}"
+    # The pod's bind mount reaches the file a link names, so that file's
+    # permissions are the ones the WAF meets.
+    follow: true
+    get_checksum: false
+    get_mime: false
+    get_attributes: false
+  loop:
+    - waf/default.conf.template
+    - waf/nginx-limits.conf
+    - waf/nginx-headers.conf
+    - waf/REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf
+    - waf/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf
+  register: _carlos_waf_mount_stat
+  check_mode: false
+
+- name: Refuse a mounted WAF file that the WAF's unprivileged user cannot read
+  ansible.builtin.assert:
+    that: >-
+      item.stat.roth
+      or item.stat.uid not in [0, carlos_service_uid | int]
+      or item.stat.gid not in [0, carlos_service_gid | int]
+    quiet: true
+    fail_msg: >-
+      {{ carlos_conf_dir }}/{{ item.item }} has mode {{ item.stat.mode }}, so
+      others may not read it. The WAF pod mounts it, and the WAF runs as the
+      image's unprivileged nginx user in the pod's user namespace, where
+      neither its owner ({{ item.stat.pw_name | default(item.stat.uid) }}) nor
+      its group ({{ item.stat.gr_name | default(item.stat.gid) }}) is that
+      user's own: it could read the file only through the permission granted
+      to others. The WAF would fail at its next start and take the HTTPS front
+      door down, so the play stops here, before it moves any data, installs
+      any WAF file or re-renders a pod. Give the file the mode the play
+      installs it with, as it holds no secret: chmod 0644
+      {{ carlos_conf_dir }}/{{ item.item }}. Then re-run the play.
+  # Nothing there yet is the fresh-host case: the install step writes 0644.
+  # (ansible-core renders fail_msg for every item it runs, so skip, not pass.)
+  when: item.stat.exists
+  loop: "{{ _carlos_waf_mount_stat.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+- name: Warn about a mounted WAF file only its owner or group might let the WAF read
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: {{ carlos_conf_dir }}/{{ item.item }} has mode
+      {{ item.stat.mode }}, so others may not read it, and its owner
+      ({{ item.stat.pw_name | default(item.stat.uid) }}) or group
+      ({{ item.stat.gr_name | default(item.stat.gid) }}) belongs to neither
+      root nor the service user. The WAF runs as the image's unprivileged
+      nginx user in the pod's user namespace, and can read the file only if
+      that owner or group is its own there, which this play cannot check. If
+      it is not, the WAF fails at its next start and takes the HTTPS front
+      door down. Unless you mapped the file to the WAF's user on purpose, give
+      it the mode the play installs it with: chmod 0644
+      {{ carlos_conf_dir }}/{{ item.item }}.
+  # The refusal above has stopped the play over any file it can judge.
+  when: item.stat.exists and not item.stat.roth
+  loop: "{{ _carlos_waf_mount_stat.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
 - name: Resolve the effective WAF zone files (installed copy, else the shipped one)
   ansible.builtin.set_fact:
     _carlos_waf_effective: >-
@@ -99,12 +177,12 @@
   ansible.builtin.set_fact:
     _carlos_waf_zones: "{{ _carlos_waf_effective | carlos_nginx_zones }}"
 
-- name: Refuse a WAF server template or zone file that nginx cannot read
+- name: Refuse a WAF server template or zone file that nginx cannot parse
   ansible.builtin.assert:
     that: _carlos_waf_zones.errors | length == 0
     quiet: true
     fail_msg: >-
-      nginx would not read {{ _carlos_waf_zones.errors | join('; ') }}. It
+      nginx would not parse {{ _carlos_waf_zones.errors | join('; ') }}. It
       would refuse the whole config at the next WAF start and take the HTTPS
       front door down, so the play stops here, before it moves any data,
       installs any WAF file or re-renders a pod. Correct the file in
@@ -164,7 +242,9 @@
     # nginx-headers.conf, would leave that zone declared twice in between,
     # and a WAF restart in that window would fail to start. The staged copy
     # also keeps the operator's own declarations that the other two files
-    # apply, or the swap would leave those zones undeclared.
+    # apply, or the swap would leave those zones undeclared. Every new file
+    # gets mode 0644 before the mv: cp takes the caller's umask, and a
+    # restrictive one leaves a file the WAF's unprivileged user cannot read.
     fail_msg: >-
       The WAF files in {{ carlos_conf_dir }}/waf/ (default.conf.template,
       nginx-limits.conf and nginx-headers.conf, or the shipped copy of any
@@ -177,17 +257,18 @@
       and only outside every block. Each zone that limit_req or limit_conn
       applies needs one, made by the matching directive: limit_req_zone for
       limit_req, limit_conn_zone for limit_conn. Make each change by writing
-      the new file beside the old one and moving it over the old one with mv,
-      so a WAF restart never reads a half-written file. Add each missing
-      declaration to nginx-limits.conf (the shipped lines are in
-      conf/waf/nginx-limits.conf in the repo), and delete each extra
-      declaration, or correct its directive, where it stands. To take the
-      shipped nginx-limits.conf whole, copy it to
-      {{ carlos_conf_dir }}/waf/nginx-limits.conf.new and edit that copy: add
-      each declaration from your current nginx-limits.conf that the shipped
-      file lacks, for a zone your template or nginx-headers.conf applies, then
-      delete each zone your template or nginx-headers.conf already declares.
-      Then mv the copy over {{ carlos_conf_dir }}/waf/nginx-limits.conf. The
+      the new file beside the old one, with mode 0644, and moving it over the
+      old one with mv, so a WAF restart never reads a half-written file or one
+      the WAF cannot read. Add each missing declaration to nginx-limits.conf
+      (the shipped lines are in conf/waf/nginx-limits.conf in the repo), and
+      delete each extra declaration, or correct its directive, where it
+      stands. To take the shipped nginx-limits.conf whole, copy it to
+      {{ carlos_conf_dir }}/waf/nginx-limits.conf.new, chmod 0644 that copy so
+      the WAF can read it, and edit it: add each declaration from your
+      current nginx-limits.conf that the shipped file lacks, for a zone your
+      template or nginx-headers.conf applies, then delete each zone your
+      template or nginx-headers.conf already declares. Then mv the copy over
+      {{ carlos_conf_dir }}/waf/nginx-limits.conf. The
       other two files stay as they are, so the swap neither drops a
       declaration they rely on nor adds a second one. Then re-run the play.
       Do not delete the limits file first: the WAF pod mounts that path, so a

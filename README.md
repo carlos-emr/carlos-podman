@@ -2620,17 +2620,28 @@ Behavior changes an existing install should review before/after pulling:
     outside every block, and each zone that `limit_req` or `limit_conn`
     applies, such as `carlos_wsrevoke`, must be declared with the matching
     directive: `limit_req_zone` for a `limit_req` zone, `limit_conn_zone` for
-    a `limit_conn` one. Otherwise, or if nginx could not read one of the files
-    at all, nginx would refuse the whole config at the next WAF start. The
-    play then stops and names the zones or quotes nginx's error. By then it
-    has set up the host, installed `carlos-ctl` and made the instance's
-    directories, but it has moved no document data, installed no WAF file
-    and re-rendered no pod spec. Make each fix by writing the new file beside
-    the old one and moving it over the old one with `mv`, so a WAF restart
-    never reads a half-written file. Copy the missing lines from
-    `conf/waf/nginx-limits.conf` into yours. To take the shipped file whole,
-    copy it to `nginx-limits.conf.new` beside yours and edit the copy: add
-    each declaration from yours that the shipped file lacks, for a zone your
+    a `limit_conn` one. Otherwise, or if nginx could not parse one of the
+    files, nginx would refuse the whole config at the next WAF start. The WAF
+    must also be able to read each WAF file it mounts. It runs as the image's
+    unprivileged `nginx` user in the pod's user namespace, where neither root
+    nor the service user, who own these files, is its own, so it reads them
+    through the permission granted to others. The play reads them as root,
+    which proves nothing about that, so it checks their modes as well. It
+    refuses a mounted WAF file that others may not read when root or the
+    service user owns it and its group is root's or the service user's own.
+    If its owner or group belongs to anyone else, it only warns: that may
+    have been mapped to the WAF's user on purpose, which the play cannot
+    check. The play then stops and
+    names the zones or the file, or quotes nginx's error. By then it has set
+    up the host, installed `carlos-ctl` and made the instance's directories,
+    but it has moved no document data, installed no WAF file and re-rendered
+    no pod spec. Make each fix by writing the new file beside the old one,
+    with mode 0644, and moving it over the old one with `mv`, so a WAF
+    restart never reads a half-written file or one the WAF cannot read. Copy
+    the missing lines from `conf/waf/nginx-limits.conf` into yours. To take
+    the shipped file whole, copy it to `nginx-limits.conf.new` beside yours,
+    `chmod 0644` the copy (a copy takes your umask) and edit it: add each
+    declaration from yours that the shipped file lacks, for a zone your
     template or `nginx-headers.conf` applies, then delete each zone your
     template or `nginx-headers.conf` already declares. Then `mv` the copy
     over yours. The swap neither drops a declaration the other two files
