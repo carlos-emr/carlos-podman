@@ -59,14 +59,19 @@
          ~ ' '
          ~ (_carlos_waf_effective['waf/nginx-headers.conf']
             | regex_replace('(?m)#.*$', '')) }}
-    # `limit_req zone=NAME ...;` and `limit_conn NAME N;` — the directive name
-    # followed by whitespace, so limit_req_status / limit_conn_zone never match.
+    # The directive name must be followed by whitespace, so limit_req_status,
+    # limit_conn_zone and the like never match. nginx reads limit_req's
+    # parameters in any order, and a zone declaration's in any order after the
+    # key, so each directive is searched up to its `;` for its zone= value;
+    # only `limit_conn NAME N;` is positional. A zone name is any token nginx
+    # takes (hyphens included): it ends at whitespace, `;`, a quote (\x22,
+    # \x27) or, in a declaration, the `:size` suffix.
     _applied: >-
-      {{ ((_tpl | regex_findall('\blimit_req\s+zone=([A-Za-z0-9_]+)'))
-          + (_tpl | regex_findall('\blimit_conn\s+([A-Za-z0-9_]+)\s')))
+      {{ ((_tpl | regex_findall('\blimit_req\s[^;]*?\bzone=([^\s;:\x22\x27]+)'))
+          + (_tpl | regex_findall('\blimit_conn\s+([^\s;\x22\x27]+)\s')))
          | unique | sort }}
     _declared: >-
-      {{ _http | regex_findall('\blimit_(?:req|conn)_zone\s+\S+\s+zone=([A-Za-z0-9_]+):')
+      {{ _http | regex_findall('\blimit_(?:req|conn)_zone\s[^;]*?\bzone=([^\s;:\x22\x27]+):')
          | unique }}
     _missing: "{{ _applied | difference(_declared) }}"
   ansible.builtin.assert:

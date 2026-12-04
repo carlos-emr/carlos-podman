@@ -1335,10 +1335,44 @@ if zonepair_run "$WORK/zonepair-comment" "$WORK/zonepair-comment.log" || \
     tail -20 "$WORK/zonepair-comment.log"
     fail=1
 fi
+# 2b. Refused: nginx reads limit_req's parameters in any order, so a kept
+#     template that writes burst= before zone= still applies that zone.
+zp_dir="$(zonepair_seed zonepair-burstfirst)"
+grep -v 'zone=carlos_wsrevoke:' "$shipped_limits" > "$zp_dir/nginx-limits.conf"
+sed 's/limit_req zone=carlos_wsrevoke burst=20 nodelay;/limit_req burst=20 zone=carlos_wsrevoke nodelay;/' \
+    "$ROOT/conf/waf/default.conf.template" > "$zp_dir/default.conf.template"
+if ! grep -qF 'limit_req burst=20 zone=carlos_wsrevoke nodelay;' "$zp_dir/default.conf.template"; then
+    echo "FAIL: test setup: the shipped template no longer has the carlos_wsrevoke limit_req line"
+    fail=1
+elif zonepair_run "$WORK/zonepair-burstfirst" "$WORK/zonepair-burstfirst.log" || \
+   ! grep -qF "applies the zone(s) carlos_wsrevoke, but neither" "$WORK/zonepair-burstfirst.log"; then
+    echo "FAIL: a burst-first limit_req naming an undeclared zone was NOT refused"
+    tail -20 "$WORK/zonepair-burstfirst.log"
+    fail=1
+fi
 # 3. Accepted: a fresh host (nothing installed: the shipped pair), an operator
-#    who retuned rates and added a zone of their own, and one who moved a
-#    declaration into nginx-headers.conf (also http level, also in conf.d).
+#    who retuned rates and added a zone of their own, one who moved a
+#    declaration into nginx-headers.conf (also http level, also in conf.d), one
+#    who wrote rate= before zone= in every declaration (nginx reads them in any
+#    order after the key) and one whose own zone name has a hyphen.
 zonepair_seed zonepair-fresh > /dev/null
+zp_dir="$(zonepair_seed zonepair-reordered)"
+sed -E 's/^(limit_req_zone \$binary_remote_addr) (zone=[^ ]+) (rate=[^;]+);/\1 \3 \2;/' \
+    "$shipped_limits" > "$zp_dir/nginx-limits.conf"
+if ! grep -q '^limit_req_zone \$binary_remote_addr rate=10r/s zone=carlos_login:10m;' "$zp_dir/nginx-limits.conf"; then
+    echo "FAIL: test setup: the reordered declarations were not produced from the shipped file"
+    fail=1
+fi
+zp_dir="$(zonepair_seed zonepair-hyphen)"
+{ cat "$shipped_limits"
+  echo 'limit_req_zone $binary_remote_addr zone=site-extra:1m rate=5r/s;'
+} > "$zp_dir/nginx-limits.conf"
+sed 's/^\(\s*\)limit_req zone=carlos_wssoap burst=40 nodelay;/&\n\1limit_req zone=site-extra burst=5;/' \
+    "$ROOT/conf/waf/default.conf.template" > "$zp_dir/default.conf.template"
+if ! grep -q 'limit_req zone=site-extra burst=5;' "$zp_dir/default.conf.template"; then
+    echo "FAIL: test setup: the site-extra limit_req line was not added to the template"
+    fail=1
+fi
 zp_dir="$(zonepair_seed zonepair-tuned)"
 sed 's/rate=1r\/s;/rate=2r\/s;/' "$shipped_limits" > "$zp_dir/nginx-limits.conf"
 echo 'limit_req_zone $binary_remote_addr zone=site_extra:1m rate=5r/s;' >> "$zp_dir/nginx-limits.conf"
@@ -1347,7 +1381,7 @@ grep -v 'zone=carlos_wsrevoke:' "$shipped_limits" > "$zp_dir/nginx-limits.conf"
 { cat "$ROOT/conf/waf/nginx-headers.conf"
   echo 'limit_req_zone $binary_remote_addr zone=carlos_wsrevoke:10m rate=1r/s;'
 } > "$zp_dir/nginx-headers.conf"
-for home in zonepair-fresh zonepair-tuned zonepair-moved; do
+for home in zonepair-fresh zonepair-tuned zonepair-moved zonepair-reordered zonepair-hyphen; do
     if ! zonepair_run "$WORK/$home" "$WORK/$home.log"; then
         echo "FAIL: the zone-pair check refused a consistent pair ($home):"
         tail -20 "$WORK/$home.log"
