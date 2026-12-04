@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 CARLOS Contributors
 # Refuse a WAF config whose server template applies a throttling zone that no
-# http-level file declares. Imported by instance.yml BEFORE the verbatim conf
-# files are installed and before the WAF pod spec is re-rendered.
+# http-level file declares. Imported by instance.yml BEFORE the document-store
+# adoption, before the verbatim conf files are installed and before any pod
+# spec is re-rendered.
 #
 # default.conf.template (server blocks) APPLIES limit_req / limit_conn zones;
 # only the http-level files the WAF pod mounts into /etc/nginx/conf.d
@@ -87,8 +88,8 @@
       or the shipped copy this play would install there) applies
       the zone(s) {{ _missing | join(', ') }}, but neither nginx-limits.conf
       nor nginx-headers.conf declares them. nginx would refuse the whole config at the next
-      WAF start and take the HTTPS front door down, so the play stops here
-      with nothing changed. Copy the matching limit_req_zone /
+      WAF start and take the HTTPS front door down, so the play stops here,
+      before it moves any data, installs any WAF file or re-renders a pod. Copy the matching limit_req_zone /
       limit_conn_zone line(s) from conf/waf/nginx-limits.conf in the repo into
       {{ carlos_conf_dir }}/waf/nginx-limits.conf, or copy the shipped file
       over yours (cp conf/waf/nginx-limits.conf

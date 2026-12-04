@@ -482,6 +482,19 @@ def test_pod_mounts_and_installs_the_front_door_files() -> None:
         assert len(re.findall(rf"(?m)^\s+- {re.escape(name)}$", tasks)) == 2, name
 
 
+def test_zone_check_refuses_before_the_play_moves_any_data() -> None:
+    # The zone check stops the play. If it ran after the document-store
+    # renames, a refusal would leave the store at its new path while the pod
+    # specs (rendered much later) still mount the old one.
+    names = re.findall(r"(?m)^- name: (.+)$", INSTANCE_TASKS.read_text(encoding="utf-8"))
+    check = names.index("Refuse a WAF server template that applies an undeclared throttling zone")
+    data_moves = [i for i, name in enumerate(names) if name.startswith("Rename ")]
+    assert data_moves, "the document-store renames are expected in instance.yml"
+    assert check < min(data_moves)
+    assert check < names.index("Install verbatim conf files (never overwritten — local edits survive)")
+    assert check < names.index("Render the pod specs")
+
+
 def _pod_env(name: str) -> str:
     pod = WAF_POD.read_text(encoding="utf-8")
     m = re.search(rf'- name: {name}\n\s+value: "([^"]*)"', pod)

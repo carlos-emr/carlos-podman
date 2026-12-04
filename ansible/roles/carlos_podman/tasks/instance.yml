@@ -178,6 +178,16 @@
     - {path: "{{ carlos_secrets_private_dir }}", mode: "0700"}
     - {path: "{{ carlos_emr_home }}/build"}
 
+# --- WAF throttling zones: template and declarations must agree --------------------
+# The three WAF files install force:false, one at a time (below), so a newer
+# server template can land next to an older operator-owned nginx-limits.conf.
+# Read-only, and placed BEFORE the data adoption: a refusal here leaves the
+# document store where the running pod specs mount it, installs no WAF file
+# and re-renders no pod. Its own file so tests/ansible-checks.sh can drive the
+# real tasks.
+- name: Refuse a WAF server template that applies an undeclared throttling zone
+  ansible.builtin.import_tasks: waf_zone_pair.yml
+
 # --- data adoption (pre-existing EMR_HOME; no-ops on a fresh one) ------------------
 - name: Detect an OpenO-era document directory
   ansible.builtin.stat:
@@ -303,14 +313,6 @@
     dest: "{{ carlos_tmpfiles_dir }}/{{ carlos_instance }}-emr.conf"
     mode: "0644"
     content: "d {{ carlos_run_secrets_dir }} 0700 {{ carlos_service_user }} {{ carlos_service_user }} -\n"
-
-# --- WAF throttling zones: template and declarations must agree --------------------
-# The three WAF files below install force:false, one at a time, so a newer
-# server template can land next to an older operator-owned nginx-limits.conf.
-# Read-only; refuses BEFORE anything is installed or the WAF pod is re-rendered.
-# Its own file so tests/ansible-checks.sh can drive the real tasks.
-- name: Refuse a WAF server template that applies an undeclared throttling zone
-  ansible.builtin.import_tasks: waf_zone_pair.yml
 
 # --- verbatim confs (operator-owned after first install) ---------------------------
 - name: Install verbatim conf files (never overwritten — local edits survive)
