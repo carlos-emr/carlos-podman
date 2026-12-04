@@ -1308,6 +1308,10 @@ echo "==> WAF zone pair: each applied zone is declared exactly once, by its dire
 # seeded install trees (the full role cannot drive a pre-created conf tree in
 # check mode; see the posture block above). It must refuse the mismatch, name
 # the zone, and leave the operator's files alone.
+# The fixtures stand for files the play installs 0644, whatever the caller's
+# umask: the check also refuses a mounted WAF file the WAF's nginx cannot read.
+zp_umask="$(umask)"
+umask 022
 zonepair_play="$WORK/plays/zonepair.yml"
 cat > "$zonepair_play" <<'YML'
 - hosts: localhost
@@ -1322,9 +1326,15 @@ cat > "$zonepair_play" <<'YML'
         name: carlos_podman
         tasks_from: waf_zone_pair.yml
 YML
-zonepair_run() {  # zonepair_run <emr_home> <log>
+zonepair_run() {  # zonepair_run <emr_home> <log> [ansible-playbook args]
+    local home="$1" log="$2"
+    shift 2
+    # The service user is whoever runs this harness: it owns the fixtures, as
+    # the service user owns the installed files after a play.
     ANSIBLE_ROLES_PATH="$ROOT/ansible/roles" \
-        ansible-playbook -i localhost, -e "carlos_emr_home=$1" "$zonepair_play" > "$2" 2>&1
+        ansible-playbook -i localhost, -e "carlos_emr_home=$home" \
+        -e "carlos_service_uid=$(id -u)" -e "carlos_service_gid=$(id -g)" \
+        "$@" "$zonepair_play" > "$log" 2>&1
 }
 zonepair_seed() {  # zonepair_seed <name> — an empty install tree; echoes its waf dir
     mkdir -p "$WORK/$1/container/conf/waf"
@@ -1350,8 +1360,10 @@ elif ! grep -qF "nothing declares the zone(s) carlos_wsrevoke, which" "$WORK/zon
 # nginx-headers.conf still declares one of its zones (a restart between the two
 # edits would load a zone declared twice). The copy keeps the operator's own
 # declarations that the other two files still apply: without them the swap
-# leaves such a zone undeclared.
+# leaves such a zone undeclared. And it gets mode 0644 before the swap: a copy
+# made under a restrictive umask is one the WAF's nginx cannot read.
 elif ! grep -qF "waf/nginx-limits.conf.new" "$WORK/zonepair-stale.log" || \
+     ! grep -qF "chmod 0644 that copy" "$WORK/zonepair-stale.log" || \
      ! grep -qF "Do not delete the limits file first" "$WORK/zonepair-stale.log" || \
      ! grep -qF "that the shipped file lacks" "$WORK/zonepair-stale.log" || \
      grep -qF "copy the shipped file over yours" "$WORK/zonepair-stale.log" || \
@@ -1537,7 +1549,7 @@ if zonepair_run "$WORK/zonepair-template-twice" "$WORK/zonepair-template-twice.l
     tail -20 "$WORK/zonepair-template-twice.log"
     fail=1
 fi
-# 2l. Refused: a file nginx cannot read at all (here a quote left open) fails
+# 2l. Refused: a file nginx cannot parse (here a quote left open) fails
 #     the whole config, zones or not. The refusal names the file and gives
 #     nginx's own error.
 zp_dir="$(zonepair_seed zonepair-syntax)"
@@ -1545,10 +1557,48 @@ zp_dir="$(zonepair_seed zonepair-syntax)"
   echo 'add_header X-Site "unclosed;'
 } > "$zp_dir/nginx-headers.conf"
 if zonepair_run "$WORK/zonepair-syntax" "$WORK/zonepair-syntax.log" || \
-   ! grep -qF "nginx would not read waf/nginx-headers.conf: unexpected end of file, expecting" \
+   ! grep -qF "nginx would not parse waf/nginx-headers.conf: unexpected end of file, expecting" \
        "$WORK/zonepair-syntax.log"; then
-    echo "FAIL: an nginx-headers.conf that nginx cannot read was NOT refused"
+    echo "FAIL: an nginx-headers.conf that nginx cannot parse was NOT refused"
     tail -20 "$WORK/zonepair-syntax.log"
+    fail=1
+fi
+# 2m. Refused: the WAF's nginx runs as an unprivileged user in the pod's user
+#     namespace, where neither root nor the service user is its own, so it
+#     reads a mounted WAF file they own only through the permission granted to
+#     others. The play reads as root, so its own read proves nothing about the
+#     WAF's. Each such file is named, and left as it is.
+zp_dir="$(zonepair_seed zonepair-mode)"
+install -m 0640 "$shipped_limits" "$zp_dir/nginx-limits.conf"
+install -m 0600 "$ROOT/conf/waf/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf" \
+    "$zp_dir/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf"
+if zonepair_run "$WORK/zonepair-mode" "$WORK/zonepair-mode.log" || \
+   ! grep -qF "$zp_dir/nginx-limits.conf has mode 0640" "$WORK/zonepair-mode.log" || \
+   ! grep -qF "$zp_dir/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf has mode 0600" \
+       "$WORK/zonepair-mode.log" || \
+   ! grep -qF "chmod 0644 $zp_dir/nginx-limits.conf" "$WORK/zonepair-mode.log"; then
+    echo "FAIL: mounted WAF files the WAF's nginx cannot read were NOT refused, each named:"
+    tail -20 "$WORK/zonepair-mode.log"
+    fail=1
+elif [[ "$(stat -c %a "$zp_dir/nginx-limits.conf")" != 640 ]] || \
+     [[ "$(stat -c %a "$zp_dir/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf")" != 600 ]]; then
+    echo "FAIL: the WAF readability check changed a mounted WAF file's mode"
+    fail=1
+fi
+# 2n. Warned, not refused: an owner or group other than root and the service
+#     user may be the WAF's nginx itself in the pod's user namespace (mapped
+#     there on purpose), which the play cannot check. Here the service user is
+#     someone else, and as root the harness also hands the file to a third uid.
+zp_dir="$(zonepair_seed zonepair-mapped)"
+install -m 0640 "$shipped_limits" "$zp_dir/nginx-limits.conf"
+if [[ "$(id -u)" == 0 ]]; then
+    chown 4242:4242 "$zp_dir/nginx-limits.conf"
+fi
+if ! zonepair_run "$WORK/zonepair-mapped" "$WORK/zonepair-mapped.log" \
+        -e carlos_service_uid=4243 -e carlos_service_gid=4243 || \
+   ! grep -qF "WARNING: $zp_dir/nginx-limits.conf has mode 0640" "$WORK/zonepair-mapped.log"; then
+    echo "FAIL: a mounted WAF file whose owner may be the WAF's nginx was not passed with a WARNING:"
+    tail -20 "$WORK/zonepair-mapped.log"
     fail=1
 fi
 # 3. Accepted: a fresh host (nothing installed: the shipped pair), an operator
@@ -1622,8 +1672,13 @@ for home in zonepair-fresh zonepair-tuned zonepair-moved zonepair-reordered zone
         echo "FAIL: the zone-pair check refused a consistent pair ($home):"
         tail -20 "$WORK/$home.log"
         fail=1
+    elif grep -qF "which this play cannot check" "$WORK/$home.log"; then
+        echo "FAIL: the WAF readability check warned about a 0644 file ($home):"
+        tail -20 "$WORK/$home.log"
+        fail=1
     fi
 done
+umask "$zp_umask"
 
 echo "==> vmalert rules: aggregated ingestion alert + memory/load coverage"
 # LogIngestionStalled must aggregate: VictoriaLogs exports the counter per

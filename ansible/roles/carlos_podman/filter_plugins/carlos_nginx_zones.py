@@ -14,7 +14,7 @@ one it refuses, so this follows nginx:
   too, and the string may hold ';', '#', braces and newlines. A backslash
   escapes the next character anywhere; \\" \\' \\\\ \\t \\r \\n decode, and any
   other escape keeps its backslash. '${' continues a word, and so does a '}'
-  or a quote inside one. Text nginx refuses to read is refused here, in
+  or a quote inside one. Text nginx refuses to parse is refused here, in
   nginx's words;
 - its block parser: '{' opens a block named by its directive, '}' closes it;
 - the limit_req and limit_conn modules. `limit_req_zone KEY zone=NAME:SIZE ...`
@@ -77,7 +77,7 @@ def read_directives(text: str) -> List[Directive]:
 
     A block's own directive (`server`, `location / `) comes first, then what
     the block holds, each with that block's name. Raises ValueError, worded
-    as nginx -t words it, for text nginx refuses to read.
+    as nginx -t words it, for text nginx refuses to parse.
     """
     text = _PROXY_SSL.sub(r"\1include includes/proxy_backend_ssl.conf;", text)
     found: List[Directive] = []
@@ -216,7 +216,7 @@ def zone_uses(text: str) -> Dict[str, List[str]]:
 def zone_uses_by_file(files: Mapping[str, str]) -> Dict[str, List[str]]:
     """zone_uses over FILES (name -> text), merged in their order.
 
-    A file nginx would not read adds no zones, since what follows its error is
+    A file nginx would not parse adds no zones, since what follows its error is
     unknown; "errors" holds "NAME: nginx's message" for it instead.
     """
     merged: Dict[str, List[str]] = {name: [] for name in _DIRECTIVES + ("errors",)}
