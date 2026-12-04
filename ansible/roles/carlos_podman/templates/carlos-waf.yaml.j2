@@ -202,7 +202,8 @@ spec:
         # line (conf/waf/default.conf.template). Any Host not listed there
         # lands on the catch-all default server and is closed with 444, so
         # BIND_IP is listed (the self-signed certificate carries it as an IP
-        # SAN, and the monitor and admins reach https://<bind-ip>/), plus
+        # SAN, and the monitor and admins reach https://<bind-ip>/) unless it
+        # is 0.0.0.0, which no client sends as a Host, plus
         # carlos_waf_server_aliases for further hostnames. Space-separated;
         # the role asserts each alias is a plain name, so nothing here can
         # inject nginx syntax.

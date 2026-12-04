@@ -167,9 +167,11 @@ carlos_waf_paranoia: 1
 carlos_waf_anomaly_inbound: 5
 carlos_waf_anomaly_outbound: 4
 # Extra hostnames the front door answers to, besides carlos_server_name and
-# carlos_bind_ip (both always accepted). Every other Host header — scanners on
-# the bare IP of another interface, a DNS name you never configured, a forged
-# Host — gets the catch-all server's 444 (connection closed, no response).
+# carlos_bind_ip (both accepted automatically, except carlos_bind_ip 0.0.0.0,
+# which is no name anyone browses to: with an any-address bind, list the
+# host's own addresses here). Every other Host header — scanners on the bare
+# IP of another interface, a DNS name you never configured, a forged Host —
+# gets the catch-all server's 444 (connection closed, no response).
 # Add a name here when clinicians reach the EMR by a second DNS name; the
 # certificate must cover it too. Plain names/addresses only (asserted).
 carlos_waf_server_aliases: []

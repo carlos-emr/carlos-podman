@@ -1232,9 +1232,12 @@ end, but cannot exercise the cookie flow.
 
 ## Front-door throttling
 
-Two layers throttle the routes an attacker can use without an account.
-Neither throttles the clinical application itself, a chatty AJAX UI that a
-whole clinic reaches from one address.
+Two layers throttle the routes an attacker can use without an account: the
+sign-in and API routes. The clinical application itself is a chatty AJAX UI
+that a whole clinic reaches from one address. The WAF sets no limit on it,
+and neither layer gives it a tier of its own. Only the in-app global tier
+covers it: 3000 requests a minute per address on every path, a flood
+backstop sized for a whole clinic.
 
 **At the WAF (nginx).** `conf/waf/nginx-limits.conf` declares per-address
 `limit_req`/`limit_conn` zones, and `conf/waf/default.conf.template` applies
@@ -1268,7 +1271,9 @@ refuses, at the edge:
   dot segments and encoded control characters or `/`.
 - Any `Host` other than `carlos_server_name`, `carlos_bind_ip` or an entry
   in `carlos_waf_server_aliases`: the catch-all default server closes the
-  connection without answering (444).
+  connection without answering (444). With `carlos_bind_ip: 0.0.0.0` the
+  bind address is not accepted as a name; list the host's own addresses in
+  `carlos_waf_server_aliases`.
 
 There is no HTTP-to-HTTPS redirect. Port 80 is not served; in acme mode
 certbot borrows it only while a renewal runs.
@@ -2549,10 +2554,19 @@ Behavior changes an existing install should review before/after pulling:
   pairs), or siblings' traffic hits the drop policy.
 - **Front-door throttling and the client address** (see
   [Front-door throttling](#front-door-throttling)):
-  - **WAF files land automatically.** The new WAF files
-    (`conf/waf/default.conf.template`, `conf/waf/nginx-limits.conf`,
-    `conf/waf/REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf`) and the
-    re-rendered WAF pod spec reach existing installs on the next play.
+  - **New WAF files land on the next play, if nothing is in their way.**
+    No earlier release installed `conf/waf/default.conf.template`,
+    `conf/waf/nginx-limits.conf` or
+    `conf/waf/REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf`, so the next play
+    creates them and the re-rendered WAF pod spec mounts them. After that
+    they are operator-owned like the other conf files, and a later play never
+    overwrites them. If one of those paths already holds a file, for example
+    one you wrote by hand, the play keeps your file and prints the drift
+    WARNING for it. Merge the shipped file into yours. Until you do, a
+    `REQUEST-900` without the CDS rule refuses every CDS chunk upload (CRS
+    920420). One without rules 10150 and 10151 lets the CSRF token's dashes
+    score as SQL characters from paranoia 3 and refuse every form POST at
+    paranoia 4.
   - **Five changes need merging by hand.** These files are operator-owned
     and not overwritten:
     - `rejectSuspiciousURIs` in `conf/tomcat/server.xml`;
