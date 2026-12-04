@@ -438,6 +438,8 @@ elif ! grep -q "placeholder 'emr.example.ca'" "$WORK/acmehost-run.log"; then
 fi
 
 echo "==> config safety asserts: front-door aliases and rate-limit mode"
+# The same fake key as the other legs, encoded here rather than pasted.
+fd_test_key=$(printf '%s' 'test-encryption-key-32-bytes-b64!!' | base64)
 # carlos_waf_server_aliases lands verbatim on the WAF's nginx server_name line
 # (through CARLOS_SERVER_ALIASES), so anything but a plain name must refuse
 # before it can inject nginx syntax; RateLimitFilter silently treats an
@@ -454,7 +456,7 @@ for leg in alias mode; do
 {
   "carlos_emr_home": "$WORK/check-prefix/emr",
   "carlos_db_root_password": "test-root-pw",
-  "carlos_encryption_secret_key": "dGVzdC1lbmNyeXB0aW9uLWtleS0zMi1ieXRlcy1iNjQhIQ==",
+  "carlos_encryption_secret_key": "$fd_test_key",
   $bad,
   "ansible_python_interpreter": "$(command -v python3)"
 }

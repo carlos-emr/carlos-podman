@@ -161,35 +161,47 @@ def _route(server: Directive, path: str) -> Tuple[str, Optional[str]]:
 
 
 # --- routing ---------------------------------------------------------------------
+def _zone(name: str) -> tuple:
+    """The `_route` result for a location throttled by limit_req zone `name`."""
+    return ("zone", name)
+
+
+# Expected outcomes, named so each route row reads as "path -> zone".
+SIGN_IN_ZONE = _zone("carlos_login")
+MACHINE_AUTH_ZONE = _zone("carlos_wsauth")
+WS_API_ZONE = _zone("carlos_wsapi")
+WS_SOAP_ZONE = _zone("carlos_wssoap")
+WS_REST_ZONE = _zone("carlos_wsrest")
+
 ROUTES = [
     # human credential routes, incl. the path-parameter and case variants
     # Tomcat still routes to the same action
-    ("/carlos/login", ("zone", "carlos_login")),
-    ("/carlos/LOGIN", ("zone", "carlos_login")),
-    ("/carlos;jsessionid=AB12/login", ("zone", "carlos_login")),
-    ("/carlos/login;jsessionid=AB12", ("zone", "carlos_login")),
-    ("/carlos/forcepasswordreset", ("zone", "carlos_login")),
-    ("/carlos/forcepasswordresetSubmit", ("zone", "carlos_login")),
-    ("/carlos/mfa/loginMfa", ("zone", "carlos_login")),
-    ("/carlos/mfa;x/loginMfa", ("zone", "carlos_login")),
+    ("/carlos/login", SIGN_IN_ZONE),
+    ("/carlos/LOGIN", SIGN_IN_ZONE),
+    ("/carlos;jsessionid=AB12/login", SIGN_IN_ZONE),
+    ("/carlos/login;jsessionid=AB12", SIGN_IN_ZONE),
+    ("/carlos/forcepasswordreset", SIGN_IN_ZONE),
+    ("/carlos/forcepasswordresetSubmit", SIGN_IN_ZONE),
+    ("/carlos/mfa/loginMfa", SIGN_IN_ZONE),
+    ("/carlos/mfa;x/loginMfa", SIGN_IN_ZONE),
     # the login page's own assets and the rest of the MFA UI stay out
     ("/carlos/loginResource/carlos.css", ("proxy", None)),
     ("/carlos/mfa/setupMfa", ("proxy", None)),
     # machine credential routes
-    ("/carlos/ws/LoginService", ("zone", "carlos_wsauth")),
-    ("/carlos/ws;x/LoginService", ("zone", "carlos_wsauth")),
-    ("/carlos/ws/oauth/initiate", ("zone", "carlos_wsauth")),
-    ("/carlos/ws/oauth/token", ("zone", "carlos_wsauth")),
+    ("/carlos/ws/LoginService", MACHINE_AUTH_ZONE),
+    ("/carlos/ws;x/LoginService", MACHINE_AUTH_ZONE),
+    ("/carlos/ws/oauth/initiate", MACHINE_AUTH_ZONE),
+    ("/carlos/ws/oauth/token", MACHINE_AUTH_ZONE),
     # OAuth data API and consent page
-    ("/carlos/ws/services/demographics", ("zone", "carlos_wsapi")),
-    ("/carlos/ws/oauth/authorize", ("zone", "carlos_wsapi")),
+    ("/carlos/ws/services/demographics", WS_API_ZONE),
+    ("/carlos/ws/oauth/authorize", WS_API_ZONE),
     # session REST API, before the SOAP catch-all
-    ("/carlos/ws/rs/forms/allEncounterForms", ("zone", "carlos_wsrest")),
-    ("/carlos/ws;x/rs;y/demographics", ("zone", "carlos_wsrest")),
-    ("/carlos/ws/rs", ("zone", "carlos_wsrest")),
+    ("/carlos/ws/rs/forms/allEncounterForms", WS_REST_ZONE),
+    ("/carlos/ws;x/rs;y/demographics", WS_REST_ZONE),
+    ("/carlos/ws/rs", WS_REST_ZONE),
     # every other SOAP service
-    ("/carlos/ws/DemographicService", ("zone", "carlos_wssoap")),
-    ("/carlos/ws", ("zone", "carlos_wssoap")),
+    ("/carlos/ws/DemographicService", WS_SOAP_ZONE),
+    ("/carlos/ws", WS_SOAP_ZONE),
     # refused at the edge
     ("/carlos/ws/SystemInfoService", ("return", "404")),
     ("/carlos/monitoring", ("return", "404")),
