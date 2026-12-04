@@ -30,7 +30,10 @@ permissions:
 
 jobs:
   python:
-    runs-on: ubuntu-latest
+    # Pinned, not ubuntu-latest: ubuntu-latest moved to 26.04, for which
+    # actions/setup-python has no Python 3.9 build, and the 3.9 leg below is
+    # the requires-python floor this job exists to hold.
+    runs-on: ubuntu-24.04
     strategy:
       matrix:
         # 3.9 mirrors pyproject's requires-python floor (EL9 hosts); a
