@@ -84,27 +84,25 @@ class Directive:
         return out
 
 
-# Quoted strings, then words (which may embed the entrypoint's ${NAME}
-# placeholders, braces and all), then the structural characters.
+# Quoted strings, then a comment (a '#' where a token would start, to end of
+# line), then words (which may embed the entrypoint's ${NAME} placeholders,
+# braces and all, and a '#' after their first character), then the
+# structural characters. Matching quoted strings first keeps a '#' inside one
+# from being read as a comment, as nginx reads it.
 _TOKEN = re.compile(
     r'"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\''
+    r"|#[^\n]*"
     r"|(?:\$\{[A-Za-z0-9_]+\}|[^\s{};\"'])+"
     r"|[{};]"
 )
 
 
 def _tokens(text: str) -> List[str]:
-    out = []
     # As the image's PROXY_SSL=on step does (sed over the rendered file).
     text = re.sub(
         r"(?m)^([ \t]*)PROXY_SSL_CONFIG[ \t]*$", r"\1include includes/proxy_backend_ssl.conf;", text
     )
-    for line in text.splitlines():
-        # Comments run to end of line; no '#' appears inside a quoted string
-        # in these files (asserted by the parse round-trip below).
-        stripped = re.sub(r"(^|\s)#.*$", "", line)
-        out.extend(_TOKEN.findall(stripped))
-    return out
+    return [tok for tok in _TOKEN.findall(text) if not tok.startswith("#")]
 
 
 def _parse(text: str) -> Directive:
@@ -126,6 +124,17 @@ def _parse(text: str) -> Directive:
             words.append(tok[1:-1] if tok[0] in "\"'" else tok)
     assert len(stack) == 1 and not words, "unbalanced braces"
     return stack[0]
+
+
+def test_reader_treats_hash_as_nginx_does() -> None:
+    # A '#' starts a comment only where a token could start; inside a quoted
+    # string or a word it is an ordinary character.
+    text = 'add_header X "a # b";  # comment\nset $v x#y;# comment\n# comment\nkeepalive 1;'
+    assert [(d.name, d.args) for d in _parse(text).walk()] == [
+        ("add_header", ["X", "a # b"]),
+        ("set", ["$v", "x#y"]),
+        ("keepalive", ["1"]),
+    ]
 
 
 @pytest.fixture(scope="module")
