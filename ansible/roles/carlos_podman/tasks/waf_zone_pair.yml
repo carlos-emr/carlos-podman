@@ -162,7 +162,9 @@
     # rename. Copying the shipped limits file over the live one while
     # nginx-headers.conf still declares one of its zones, then editing
     # nginx-headers.conf, would leave that zone declared twice in between,
-    # and a WAF restart in that window would fail to start.
+    # and a WAF restart in that window would fail to start. The staged copy
+    # also keeps the operator's own declarations that the other two files
+    # apply, or the swap would leave those zones undeclared.
     fail_msg: >-
       The WAF files in {{ carlos_conf_dir }}/waf/ (default.conf.template,
       nginx-limits.conf and nginx-headers.conf, or the shipped copy of any
@@ -181,10 +183,12 @@
       conf/waf/nginx-limits.conf in the repo), and delete each extra
       declaration, or correct its directive, where it stands. To take the
       shipped nginx-limits.conf whole, copy it to
-      {{ carlos_conf_dir }}/waf/nginx-limits.conf.new, delete from that copy
-      each zone your template or nginx-headers.conf already declares, then mv
-      it over {{ carlos_conf_dir }}/waf/nginx-limits.conf: the other two files
-      stay as they are, so no zone is declared twice at any moment. Then
-      re-run the play. Do not delete the limits file first: the WAF pod mounts
-      that path, so a WAF restart before the play installs a replacement would
-      fail to start.
+      {{ carlos_conf_dir }}/waf/nginx-limits.conf.new and edit that copy: add
+      each declaration from your current nginx-limits.conf that the shipped
+      file lacks, for a zone your template or nginx-headers.conf applies, then
+      delete each zone your template or nginx-headers.conf already declares.
+      Then mv the copy over {{ carlos_conf_dir }}/waf/nginx-limits.conf. The
+      other two files stay as they are, so the swap neither drops a
+      declaration they rely on nor adds a second one. Then re-run the play.
+      Do not delete the limits file first: the WAF pod mounts that path, so a
+      WAF restart before the play installs a replacement would fail to start.

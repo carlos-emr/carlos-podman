@@ -19,11 +19,13 @@ one it refuses, so this follows nginx:
 - its block parser: '{' opens a block named by its directive, '}' closes it;
 - the limit_req and limit_conn modules. `limit_req_zone KEY zone=NAME:SIZE ...`
   and `limit_conn_zone KEY zone=NAME:SIZE` declare NAME; their parameters come
-  in any order after the key, and nginx takes them only at http level, which
-  is outside every block of these files (nginx includes all three at http
-  level). `limit_req zone=NAME ...` applies every zone it names, and
-  `limit_conn NAME N` applies NAME, at http, server or location level. Names
-  keep their case.
+  in any order after the key, the last zone= names the zone, and nginx takes
+  them only at http level, which is outside every block of these files (nginx
+  includes all three at http level). `limit_req zone=NAME ...` applies every
+  zone it names, and `limit_conn NAME N` applies NAME, at http, server or
+  location level. Names keep their case. The rest of a declaration (its size,
+  its rate, how many arguments it has) is nginx -t's to check, not this
+  reader's.
 
 default.conf.template is a template. With PROXY_SSL=on the image turns the bare
 PROXY_SSL_CONFIG line into an include, and this reader makes that same
@@ -184,12 +186,21 @@ def zone_uses(text: str) -> Dict[str, List[str]]:
         if name in _DECLARE:
             if blocks:
                 continue  # nginx refuses it there ("not allowed here")
+            # nginx reads each zone=NAME:SIZE in turn and names the zone after
+            # the last one. It refuses the whole config over a zone= with no
+            # ':' ("invalid zone size"), wherever it stands, and over a last
+            # zone= with no name ("must have "zone" parameter"), so such a
+            # declaration declares nothing here.
+            declared = ""
             for arg in args[1:]:  # args[0] is the key, whatever it looks like
                 if arg.startswith("zone="):
-                    # Without :SIZE nginx declares nothing ("invalid zone size").
                     zone, size_follows, _ = arg[len("zone=") :].partition(":")
-                    if zone and size_follows:
-                        uses[name].append(zone)
+                    if not size_follows:
+                        declared = ""
+                        break
+                    declared = zone
+            if declared:
+                uses[name].append(declared)
         elif name in ("limit_req", "limit_conn") and set(blocks) <= _APPLY_BLOCKS:
             if name == "limit_req":
                 uses[name].extend(

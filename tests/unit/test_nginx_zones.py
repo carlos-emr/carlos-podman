@@ -193,9 +193,22 @@ ZONE_CASES = [
         _zones(req_zone=["a"]),
     ),
     (
-        # nginx refuses zone=NAME without :SIZE ("invalid zone size").
-        "a-declaration-needs-a-size",
-        "limit_req_zone $k zone=a rate=1r/s;\nlimit_conn_zone $k zone=b;",
+        # nginx reads each zone= of a declaration in turn and names the zone
+        # after the last one: zone=a:1m zone=b:1m declares b alone, and a name
+        # given twice in one declaration is declared once.
+        "the-last-zone-of-a-declaration-names-it",
+        "limit_req_zone $k zone=a:1m zone=b:1m;\n"
+        "limit_req_zone $k zone=c:1m zone=c:1m;\n"
+        "limit_req_zone $k zone=:1m zone=d:1m;",
+        _zones(req_zone=["b", "c", "d"]),
+    ),
+    (
+        # nginx refuses a declaration over any zone=NAME without :SIZE ("invalid
+        # zone size"), even one a later zone= would replace, and over a last
+        # zone= with no name ("must have "zone" parameter").
+        "a-declaration-nginx-refuses-declares-nothing",
+        "limit_req_zone $k zone=a rate=1r/s;\nlimit_conn_zone $k zone=b;\n"
+        "limit_req_zone $k zone=c zone=d:1m;\nlimit_req_zone $k zone=e:1m zone=:1m;",
         _zones(),
     ),
     (

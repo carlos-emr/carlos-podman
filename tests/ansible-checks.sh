@@ -1348,9 +1348,12 @@ elif ! grep -qF "nothing declares the zone(s) carlos_wsrevoke, which" "$WORK/zon
 # back, and nginx then cannot start. Taking the shipped file whole goes through
 # a staged copy that one mv swaps in, never a copy over the live file while
 # nginx-headers.conf still declares one of its zones (a restart between the two
-# edits would load a zone declared twice).
+# edits would load a zone declared twice). The copy keeps the operator's own
+# declarations that the other two files still apply: without them the swap
+# leaves such a zone undeclared.
 elif ! grep -qF "waf/nginx-limits.conf.new" "$WORK/zonepair-stale.log" || \
      ! grep -qF "Do not delete the limits file first" "$WORK/zonepair-stale.log" || \
+     ! grep -qF "that the shipped file lacks" "$WORK/zonepair-stale.log" || \
      grep -qF "copy the shipped file over yours" "$WORK/zonepair-stale.log" || \
      grep -qiF "remove that file" "$WORK/zonepair-stale.log"; then
     echo "FAIL: the zone-pair refusal does not tell the operator to swap a staged limits file in place:"

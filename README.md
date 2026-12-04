@@ -2622,18 +2622,23 @@ Behavior changes an existing install should review before/after pulling:
     directive: `limit_req_zone` for a `limit_req` zone, `limit_conn_zone` for
     a `limit_conn` one. Otherwise, or if nginx could not read one of the files
     at all, nginx would refuse the whole config at the next WAF start. The
-    play then stops, names the zones or quotes nginx's error, and changes
-    nothing. Make each fix by writing the new file beside the old one and
-    moving it over the old one with `mv`, so a WAF restart never reads a
-    half-written file. Copy the missing lines from
+    play then stops and names the zones or quotes nginx's error. By then it
+    has set up the host, installed `carlos-ctl` and made the instance's
+    directories, but it has moved no document data, installed no WAF file
+    and re-rendered no pod spec. Make each fix by writing the new file beside
+    the old one and moving it over the old one with `mv`, so a WAF restart
+    never reads a half-written file. Copy the missing lines from
     `conf/waf/nginx-limits.conf` into yours. To take the shipped file whole,
-    copy it to `nginx-limits.conf.new` beside yours, delete from the copy each
-    zone your template or `nginx-headers.conf` already declares, and `mv` it
-    over yours: no zone is then declared twice at any moment, which a copy
-    over the live file followed by an edit of `nginx-headers.conf` would
-    allow. Then play again. Replace the file in place rather than deleting it
-    first: the WAF pod mounts that path, so a WAF restart before the play
-    installs a replacement would fail to start and leave HTTPS down.
+    copy it to `nginx-limits.conf.new` beside yours and edit the copy: add
+    each declaration from yours that the shipped file lacks, for a zone your
+    template or `nginx-headers.conf` applies, then delete each zone your
+    template or `nginx-headers.conf` already declares. Then `mv` the copy
+    over yours. The swap neither drops a declaration the other two files
+    rely on nor adds a second one; a copy over the live file followed by an
+    edit of `nginx-headers.conf` can do both. Then play again. Replace the
+    file in place rather than deleting it first: the WAF pod mounts that
+    path, so a WAF restart before the play installs a replacement would fail
+    to start and leave HTTPS down.
   - **Five changes need merging by hand.** These files are operator-owned
     and not overwritten:
     - `rejectSuspiciousURIs` in `conf/tomcat/server.xml`;
