@@ -1461,11 +1461,55 @@ if zonepair_run "$WORK/zonepair-twotypes" "$WORK/zonepair-twotypes.log" || \
     tail -20 "$WORK/zonepair-twotypes.log"
     fail=1
 fi
+# 2g. Refused: nginx compares zone names with their case, so SITE is not site.
+#     A template that applies both needs both declared; declaring site alone
+#     leaves SITE undeclared.
+zp_dir="$(zonepair_seed zonepair-case-missing)"
+{ cat "$shipped_limits"
+  echo 'limit_req_zone $binary_remote_addr zone=site:1m rate=5r/s;'
+} > "$zp_dir/nginx-limits.conf"
+sed 's/^\(\s*\)limit_req zone=carlos_wssoap burst=40 nodelay;/&\n\1limit_req zone=site burst=5;\n\1limit_req zone=SITE burst=5;/' \
+    "$ROOT/conf/waf/default.conf.template" > "$zp_dir/default.conf.template"
+if ! grep -q 'limit_req zone=SITE burst=5;' "$zp_dir/default.conf.template"; then
+    echo "FAIL: test setup: the site and SITE limit_req lines were not added to the template"
+    fail=1
+elif zonepair_run "$WORK/zonepair-case-missing" "$WORK/zonepair-case-missing.log" || \
+   ! grep -qF "applies the zone(s) SITE, but neither" "$WORK/zonepair-case-missing.log"; then
+    echo "FAIL: an applied SITE zone with only site declared was NOT refused"
+    tail -20 "$WORK/zonepair-case-missing.log"
+    fail=1
+fi
+# 2h. Refused: SITE declared twice is a duplicate, even next to one site.
+zp_dir="$(zonepair_seed zonepair-case-twice)"
+{ cat "$shipped_limits"
+  echo 'limit_req_zone $binary_remote_addr zone=site:1m rate=5r/s;'
+  echo 'limit_req_zone $binary_remote_addr zone=SITE:1m rate=5r/s;'
+  echo 'limit_req_zone $binary_remote_addr zone=SITE:1m rate=5r/s;'
+} > "$zp_dir/nginx-limits.conf"
+if zonepair_run "$WORK/zonepair-case-twice" "$WORK/zonepair-case-twice.log" || \
+   ! grep -qF "declare the zone(s) SITE more than once" "$WORK/zonepair-case-twice.log"; then
+    echo "FAIL: SITE declared twice next to one site was NOT refused"
+    tail -20 "$WORK/zonepair-case-twice.log"
+    fail=1
+fi
+# 2i. Refused: something at a zone file's path that cannot be read as a file
+#     (here a directory) is what the WAF pod would mount. The check must stop,
+#     not stand the shipped copy in for it and pass.
+zp_dir="$(zonepair_seed zonepair-unreadable)"
+mkdir "$zp_dir/nginx-limits.conf"
+if zonepair_run "$WORK/zonepair-unreadable" "$WORK/zonepair-unreadable.log" || \
+   ! grep -qF "waf/nginx-limits.conf is there, but this play cannot read it as a file" \
+       "$WORK/zonepair-unreadable.log"; then
+    echo "FAIL: an nginx-limits.conf path that cannot be read as a file was NOT refused"
+    tail -20 "$WORK/zonepair-unreadable.log"
+    fail=1
+fi
 # 3. Accepted: a fresh host (nothing installed: the shipped pair), an operator
 #    who retuned rates and added a zone of their own, one who moved a
 #    declaration into nginx-headers.conf (also http level, also in conf.d), one
 #    who wrote rate= before zone= in every declaration (nginx reads them in any
-#    order after the key) and one whose own zone name has a hyphen.
+#    order after the key), one whose own zone name has a hyphen and one who
+#    declares and applies both site and SITE (two zones to nginx).
 zonepair_seed zonepair-fresh > /dev/null
 zp_dir="$(zonepair_seed zonepair-reordered)"
 sed -E 's/^(limit_req_zone \$binary_remote_addr) (zone=[^ ]+) (rate=[^;]+);/\1 \3 \2;/' \
@@ -1484,6 +1528,17 @@ if ! grep -q 'limit_req zone=site-extra burst=5;' "$zp_dir/default.conf.template
     echo "FAIL: test setup: the site-extra limit_req line was not added to the template"
     fail=1
 fi
+zp_dir="$(zonepair_seed zonepair-case)"
+{ cat "$shipped_limits"
+  echo 'limit_req_zone $binary_remote_addr zone=site:1m rate=5r/s;'
+  echo 'limit_req_zone $binary_remote_addr zone=SITE:1m rate=5r/s;'
+} > "$zp_dir/nginx-limits.conf"
+sed 's/^\(\s*\)limit_req zone=carlos_wssoap burst=40 nodelay;/&\n\1limit_req zone=site burst=5;\n\1limit_req zone=SITE burst=5;/' \
+    "$ROOT/conf/waf/default.conf.template" > "$zp_dir/default.conf.template"
+if ! grep -q 'limit_req zone=SITE burst=5;' "$zp_dir/default.conf.template"; then
+    echo "FAIL: test setup: the site and SITE limit_req lines were not added to the template"
+    fail=1
+fi
 zp_dir="$(zonepair_seed zonepair-tuned)"
 sed 's/rate=1r\/s;/rate=2r\/s;/' "$shipped_limits" > "$zp_dir/nginx-limits.conf"
 echo 'limit_req_zone $binary_remote_addr zone=site_extra:1m rate=5r/s;' >> "$zp_dir/nginx-limits.conf"
@@ -1492,7 +1547,7 @@ grep -v 'zone=carlos_wsrevoke:' "$shipped_limits" > "$zp_dir/nginx-limits.conf"
 { cat "$ROOT/conf/waf/nginx-headers.conf"
   echo 'limit_req_zone $binary_remote_addr zone=carlos_wsrevoke:10m rate=1r/s;'
 } > "$zp_dir/nginx-headers.conf"
-for home in zonepair-fresh zonepair-tuned zonepair-moved zonepair-reordered zonepair-hyphen; do
+for home in zonepair-fresh zonepair-tuned zonepair-moved zonepair-reordered zonepair-hyphen zonepair-case; do
     if ! zonepair_run "$WORK/$home" "$WORK/$home.log"; then
         echo "FAIL: the zone-pair check refused a consistent pair ($home):"
         tail -20 "$WORK/$home.log"

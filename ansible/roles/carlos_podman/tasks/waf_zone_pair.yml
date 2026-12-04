@@ -24,35 +24,70 @@
 # the directive that matches how the template applies it.
 #
 # The check reads the EFFECTIVE set: the installed file where there is one,
-# otherwise the shipped file the install step is about to put there. It only
+# otherwise the shipped file the install step is about to put there. Only a
+# path with nothing at it counts as not installed. Anything else there is what
+# the install step keeps and the WAF pod mounts, so it must read as a file or
+# the play stops; the shipped copy never stands in for it. The check only
 # reads; it never writes an operator file, so stopping here leaves the running
 # WAF and its mounted files exactly as they were. Comments are stripped before
-# matching, so a commented-out declaration does not count.
+# matching, so a commented-out declaration does not count, and zone names keep
+# their case, as nginx compares them: SITE and site are two zones.
 ---
-- name: Read the installed WAF server template and zone files (if any)
-  ansible.builtin.slurp:
-    src: "{{ carlos_conf_dir }}/{{ item }}"
+- name: Find the installed WAF server template and zone files (if any)
+  ansible.builtin.stat:
+    path: "{{ carlos_conf_dir }}/{{ item }}"
+    get_checksum: false
+    get_mime: false
+    get_attributes: false
   loop:
     - waf/default.conf.template
     - waf/nginx-limits.conf
     - waf/nginx-headers.conf
-  register: _carlos_waf_zone_files
-  # A missing file is the fresh-host case, resolved to the shipped copy below.
-  failed_when: false
+  register: _carlos_waf_zone_stat
   # Read-only, and the answer is needed in --check (the drift review) too.
   check_mode: false
+
+- name: Read the installed WAF server template and zone files
+  ansible.builtin.slurp:
+    src: "{{ carlos_conf_dir }}/{{ item.item }}"
+  loop: "{{ _carlos_waf_zone_stat.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  # Nothing at the path is the fresh-host case, resolved to the shipped copy
+  # below. The stat does not follow links, like the install step's own
+  # does-it-exist check, so a dangling link is there and has to read too.
+  when: item.stat.exists
+  register: _carlos_waf_zone_files
+  # The next task reports a read failure, naming the file.
+  failed_when: false
+  check_mode: false
+
+- name: Refuse a WAF server template or zone file that is there but cannot be read
+  ansible.builtin.assert:
+    that: item is skipped or item.content is defined
+    quiet: true
+    fail_msg: >-
+      {{ carlos_conf_dir }}/{{ item.item.item }} is there, but this play cannot
+      read it as a file ({{ item.msg | default('no content returned') }}). The
+      WAF pod mounts that path and the install step keeps what is there, so
+      the play stops here, before it moves any data, installs any WAF file or
+      re-renders a pod. Replace it with a readable file, such as a copy of
+      conf/{{ item.item.item }} from the repo, then re-run the play.
+  loop: "{{ _carlos_waf_zone_files.results }}"
+  loop_control:
+    label: "{{ item.item.item }}"
 
 - name: Resolve the effective WAF zone files (installed copy, else the shipped one)
   ansible.builtin.set_fact:
     _carlos_waf_effective: >-
       {{ _carlos_waf_effective | default({})
-         | combine({item.item: (item.content | b64decode)
+         | combine({item.item.item: (item.content | b64decode)
                     if item.content is defined
                     else lookup('ansible.builtin.file',
-                                playbook_dir ~ '/../conf/' ~ item.item)}) }}
+                                playbook_dir ~ '/../conf/' ~ item.item.item)}) }}
   loop: "{{ _carlos_waf_zone_files.results }}"
   loop_control:
-    label: "{{ item.item }}"
+    label: "{{ item.item.item }}"
 
 - name: Refuse WAF zone files that do not declare each applied zone exactly once, by its directive
   vars:
@@ -77,10 +112,16 @@
     # \x27) or, in a declaration, the `:size` suffix. nginx strips the quotes
     # from a quoted argument before it looks the zone up, so a quoted
     # `limit_conn "NAME" N;` names NAME (a quoted `"zone=NAME"` already does).
+    # unique ignores case unless told otherwise, and nginx does not: folding
+    # SITE into site would hide an undeclared or twice-declared SITE, so every
+    # unique below keeps case. (difference, intersect and the equalto test
+    # already compare exactly.)
     _applied_req: >-
-      {{ _tpl | regex_findall('\blimit_req\s[^;]*?\bzone=([^\s;:\x22\x27]+)') | unique }}
+      {{ _tpl | regex_findall('\blimit_req\s[^;]*?\bzone=([^\s;:\x22\x27]+)')
+         | unique(case_sensitive=true) }}
     _applied_conn: >-
-      {{ _tpl | regex_findall('\blimit_conn\s+[\x22\x27]?([^\s;\x22\x27]+)[\x22\x27]?\s') | unique }}
+      {{ _tpl | regex_findall('\blimit_conn\s+[\x22\x27]?([^\s;\x22\x27]+)[\x22\x27]?\s')
+         | unique(case_sensitive=true) }}
     # Every declaration, repeats kept: a name declared twice is refused below.
     _declared_req: >-
       {{ _http | regex_findall('\blimit_req_zone\s[^;]*?\bzone=([^\s;:\x22\x27]+):') }}
@@ -89,16 +130,23 @@
     _declared: "{{ _declared_req + _declared_conn }}"
     # `difference` and `intersect` go through a Python set, so their order
     # follows the per-process string hash seed; sort so the message names
-    # zones the same way on every run.
-    _missing: "{{ (_applied_req + _applied_conn) | unique | difference(_declared) | sort }}"
-    _req_as_conn: "{{ _applied_req | intersect(_declared_conn) | difference(_declared_req) | sort }}"
-    _conn_as_req: "{{ _applied_conn | intersect(_declared_req) | difference(_declared_conn) | sort }}"
+    # zones the same way on every run. The sort keeps case too: a case-blind
+    # sort would leave SITE and site in set order.
+    _missing: >-
+      {{ (_applied_req + _applied_conn) | unique(case_sensitive=true)
+         | difference(_declared) | sort(case_sensitive=true) }}
+    _req_as_conn: >-
+      {{ _applied_req | intersect(_declared_conn) | difference(_declared_req)
+         | sort(case_sensitive=true) }}
+    _conn_as_req: >-
+      {{ _applied_conn | intersect(_declared_req) | difference(_declared_conn)
+         | sort(case_sensitive=true) }}
     # Jinja has no counter, so walk the distinct names and keep each one that
     # is declared more than once. ansible-core resolves an empty result to
     # None, hence the `or ''`.
     _twice_names: >-
-      {% for zone in _declared | unique | sort %}{% if _declared | select('equalto', zone)
-      | list | length > 1 %}{{ zone }} {% endif %}{% endfor %}
+      {% for zone in _declared | unique(case_sensitive=true) | sort(case_sensitive=true) %}{% if
+      _declared | select('equalto', zone) | list | length > 1 %}{{ zone }} {% endif %}{% endfor %}
     _twice: "{{ (_twice_names or '').split() }}"
     _findings: >-
       {{ ([] if not _missing else
