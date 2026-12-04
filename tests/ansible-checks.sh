@@ -1053,11 +1053,15 @@ if ! grep -q 'zeroDateTimeBehavior=convertToNull&' "$WORK/pin-knobs/carlos.prope
     fail=1
 fi
 
-echo "==> front door: in-app limiter enforcing, no local-IP prefix, WAF files wired"
-# The rendered override file must carry the WAR's enforcing posture — an
-# explicit line here beats the WAR default — and no login_local_ip prefix or
-# application-level proxy trust (Tomcat's RemoteIpValve is the one trust point).
-for want in '^WAF_RATE_LIMIT_ENABLED=true$' '^WAF_RATE_LIMIT_MODE=enforce$' \
+echo "==> front door: in-app limiter on and log-only, no local-IP prefix, WAF files wired"
+# The rendered override file must turn the in-app limiter on in detect mode
+# (log only). Under the rootless engine every client reaches CARLOS from one
+# address, so an enforcing tier would let anyone who can reach the front door
+# use up the clinic's allowance and have its own requests refused. An
+# explicit line here beats the WAR's enforcing default. No login_local_ip
+# prefix or application-level proxy trust (Tomcat's RemoteIpValve is the one
+# trust point).
+for want in '^WAF_RATE_LIMIT_ENABLED=true$' '^WAF_RATE_LIMIT_MODE=detect$' \
             '^WAF_RATE_LIMIT_DEFAULT_REQUESTS=3000$' '^login_local_ip=$' \
             '^WAF_TRUSTED_PROXY_IPS=$' '^WAF_TRUSTED_PROXY_CIDRS=$'; do
     if ! grep -qE "$want" "$WORK/pin-fresh/carlos.properties"; then
@@ -1065,10 +1069,11 @@ for want in '^WAF_RATE_LIMIT_ENABLED=true$' '^WAF_RATE_LIMIT_MODE=enforce$' \
         fail=1
     fi
 done
-pin_render "$WORK/pin-detect" "$WORK/pin-detect/emr" \
-    -e carlos_rate_limit_mode=detect -e carlos_rate_limit_enabled=false
-if ! grep -q '^WAF_RATE_LIMIT_MODE=detect$' "$WORK/pin-detect/carlos.properties" || \
-   ! grep -q '^WAF_RATE_LIMIT_ENABLED=false$' "$WORK/pin-detect/carlos.properties"; then
+# Each knob reaches the file when set away from its default.
+pin_render "$WORK/pin-enforce" "$WORK/pin-enforce/emr" \
+    -e carlos_rate_limit_mode=enforce -e carlos_rate_limit_enabled=false
+if ! grep -q '^WAF_RATE_LIMIT_MODE=enforce$' "$WORK/pin-enforce/carlos.properties" || \
+   ! grep -q '^WAF_RATE_LIMIT_ENABLED=false$' "$WORK/pin-enforce/carlos.properties"; then
     echo "FAIL: carlos_rate_limit_mode/enabled did not reach carlos.properties"
     fail=1
 fi
@@ -1177,13 +1182,26 @@ if ! posture_run "$WORK/posture-stale" "$WORK/posture-stale.log"; then
     tail -20 "$WORK/posture-stale.log"
     fail=1
 fi
-posture_findings=("(in-app limiter off)" "(log only, never 429)" "sets a non-empty login_local_ip")
+posture_findings=("(in-app limiter off)" "sets a non-empty login_local_ip")
+log_only_finding="(log only, never 429)"
 for want in "${posture_findings[@]}"; do
     if ! grep -qF "$want" "$WORK/posture-stale.log"; then
         echo "FAIL: the stale-posture advisory did not report: $want"
         fail=1
     fi
 done
+# Log-only is the role's default mode, so the stale file's MODE=detect is not
+# a finding until host_vars ask for enforce.
+if grep -qF "$log_only_finding" "$WORK/posture-stale.log"; then
+    echo "FAIL: the posture advisory flagged log-only mode, which is the role default"
+    fail=1
+fi
+posture_run "$WORK/posture-stale" "$WORK/posture-stale-enforce.log" \
+    -e carlos_rate_limit_mode=enforce || fail=1
+if ! grep -qF "$log_only_finding" "$WORK/posture-stale-enforce.log"; then
+    echo "FAIL: carlos_rate_limit_mode=enforce, but the advisory did not report the log-only file"
+    fail=1
+fi
 if grep -q "stale-secret-must-not-print" "$WORK/posture-stale.log"; then
     echo "FAIL: the posture advisory echoed carlos.properties content (db password)"
     fail=1
@@ -1201,13 +1219,14 @@ if grep -qF "in-app limiter off" "$WORK/posture-optout.log" || \
     echo "FAIL: the posture advisory ignored carlos_rate_limit_enabled=false"
     fail=1
 fi
-# Silent on a file rendered from the current template, and on a fresh host.
+# Silent on a file rendered from the current template, and on a fresh host:
+# neither a WARNING nor a NOTE under the role's defaults.
 mkdir -p "$WORK/posture-current/container/conf/carlos" "$WORK/posture-none"
 pin_render "$WORK/posture-render" "$WORK/posture-render/emr"
 cp "$WORK/posture-render/carlos.properties" "$WORK/posture-current/container/conf/carlos/"
 for home in posture-current posture-none; do
     posture_run "$WORK/$home" "$WORK/$home.log" || fail=1
-    if grep -qF "WARNING:" "$WORK/$home.log"; then
+    if grep -qE "WARNING:|NOTE:" "$WORK/$home.log"; then
         echo "FAIL: the posture advisory fired on $home"
         fail=1
     fi
@@ -1222,8 +1241,10 @@ login_local_ip 192.168
 WAF_RATE_LIMIT_ENABLED : FALSE
 WAF_RATE_LIMIT_MODE   Enforcing
 PROPS
-posture_run "$WORK/posture-variant" "$WORK/posture-variant.log" || fail=1
-for want in "${posture_findings[@]}"; do
+# host_vars ask for enforce here, so the mode line is read as well.
+posture_run "$WORK/posture-variant" "$WORK/posture-variant.log" \
+    -e carlos_rate_limit_mode=enforce || fail=1
+for want in "${posture_findings[@]}" "$log_only_finding"; do
     if ! grep -qF "$want" "$WORK/posture-variant.log"; then
         echo "FAIL: the advisory missed a line CARLOS honours: $want"
         fail=1
@@ -1246,7 +1267,8 @@ note=first line \
     login_local_ip=10.89
 login_local_ip = ,
 PROPS
-posture_run "$WORK/posture-benign" "$WORK/posture-benign.log" || fail=1
+posture_run "$WORK/posture-benign" "$WORK/posture-benign.log" \
+    -e carlos_rate_limit_mode=enforce || fail=1
 if grep -qF "WARNING:" "$WORK/posture-benign.log"; then
     echo "FAIL: the advisory flagged a line CARLOS does not apply"
     grep -F "WARNING:" "$WORK/posture-benign.log" | head -3
@@ -1254,13 +1276,17 @@ if grep -qF "WARNING:" "$WORK/posture-benign.log"; then
 fi
 # Turning the limiter DOWN in host_vars reaches only a freshly rendered file;
 # on an existing install the advisory says the installed file still enforces,
-# and stays quiet on a fresh host, where the render applies the knob.
-posture_run "$WORK/posture-current" "$WORK/posture-detect.log" \
-    -e carlos_rate_limit_mode=detect || fail=1
+# and stays quiet on a fresh host, where the render applies the knob. detect
+# is the default mode, so a file rendered for enforce gets the note under the
+# role's defaults alone.
+mkdir -p "$WORK/posture-enforcing/container/conf/carlos"
+pin_render "$WORK/posture-render-enforce" "$WORK/posture-render-enforce/emr" \
+    -e carlos_rate_limit_mode=enforce
+cp "$WORK/posture-render-enforce/carlos.properties" "$WORK/posture-enforcing/container/conf/carlos/"
+posture_run "$WORK/posture-enforcing" "$WORK/posture-detect.log" || fail=1
 posture_run "$WORK/posture-current" "$WORK/posture-off.log" \
     -e carlos_rate_limit_enabled=false || fail=1
-posture_run "$WORK/posture-none" "$WORK/posture-none-detect.log" \
-    -e carlos_rate_limit_mode=detect || fail=1
+posture_run "$WORK/posture-none" "$WORK/posture-none-detect.log" || fail=1
 for pair in "posture-detect|carlos_rate_limit_mode is detect, but the installed file still enforces" \
             "posture-off|carlos_rate_limit_enabled is false, but the installed file leaves the in-app limiter on"; do
     if ! grep -qF "${pair#*|}" "$WORK/${pair%%|*}.log"; then

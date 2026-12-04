@@ -1260,14 +1260,25 @@ default 503. Everything else has no edge limit.
 
 Every zone counts per address and before CARLOS checks who is asking, so a
 flood aimed at `/ws/rs/soapTokens` itself, from an administrator's own address,
-can still exhaust its budget. If a SOAP token revocation answers 429, change the
-account's password (Administration > User Management > Search/Edit/Delete
-Security Records). That invalidates every SOAP token the account holds for good,
-and no nginx zone covers that page. It does count against CARLOS's overall
-allowance of 3000 a minute (see the tiers below), so if that is spent from the
-same address (under the rootless engine, by anyone), the page answers 429 too:
-wait for the 60-second window to turn over, or switch the in-app limiter to
-log-only as described under "If clinic staff hit a tier" below. An expiry date of today or earlier, set on
+can still exhaust its budget. Under the rootless engine that address is
+everyone's (see "The rootless caveat" below): about one call a second from
+anyone who can reach the front door keeps `carlos_wsrevoke` empty. The zone
+stays anyway. The CARLOS release this deployment installs by default
+(2026.08.0-beta8) writes an audit row for every call it refuses for want of a
+session, and the zone is the only bound on such calls to this path. A
+per-address and server-wide budget for those rows arrives with
+carlos-emr/carlos#6509, planned for 2026.08.0-beta10; revisit the zone once
+that release ships.
+
+If a SOAP token revocation answers 429, change the account's password
+(Administration > User Management > Search/Edit/Delete Security Records). That
+invalidates every SOAP token the account holds for good, and no nginx zone
+covers that page. With the in-app limiter in its default detect mode, nothing
+refuses that page. If you set the limiter to enforce, the page counts against
+CARLOS's overall allowance of 3000 a minute (see the tiers below). Once that
+allowance is spent from the same address (under the rootless engine, by
+anyone), the page answers 429 too: wait for the 60-second window to turn over,
+or set the limiter back to detect. An expiry date of today or earlier, set on
 the same page, also stops every token at once, but only while the date stays:
 the tokens are not deleted. Before you clear the date or move it later, change
 the password or revoke the tokens, or wait the 24 hours after which every token
@@ -1294,8 +1305,11 @@ also refuses, at the edge:
 There is no HTTP-to-HTTPS redirect. Port 80 is not served; in acme mode
 certbot borrows it only while a renewal runs.
 
-**In the application.** CARLOS's `RateLimitFilter` is on and enforcing, with
-the WAR's own tiers, each counted per address over a fixed 60-second window.
+**In the application.** CARLOS's `RateLimitFilter` is on, with the WAR's own
+tiers, each counted per address over a fixed 60-second window. It runs in
+detect mode: a request over a tier is logged and still served. The WAR's own
+default is enforce; "The rootless caveat" below explains why this deployment
+only logs, and "Turning in-app enforcement on" when to switch.
 `carlos_rate_limit_enabled` and `carlos_rate_limit_mode` fill in the
 `WAF_RATE_LIMIT_ENABLED` and `WAF_RATE_LIMIT_MODE` lines when the play first
 renders `carlos.properties`; on an existing install, edit the lines there.
@@ -1317,7 +1331,8 @@ The tiers:
   are spent; change the account's password instead, as described above;
 - 1200 to the rest of `/ws/…`.
 
-Excess requests get 429 with `Retry-After`. `login_local_ip` is now empty.
+In enforce mode, excess requests get 429 with `Retry-After`. `login_local_ip`
+is now empty.
 It lists the address prefixes CARLOS treats as on the clinic network: never
 locked out after failed logins, and given each account's local PIN rule rather
 than its remote one.
@@ -1351,35 +1366,39 @@ alike, and every budget above is shared:
   behind one NAT. A busy shift start can still reach the in-app `/login`
   tier: 30 login requests a minute across the whole clinic. Heavy REST use
   from many browsers can approach the `/ws/` tier, which averages 20 requests
-  a second.
+  a second. In detect mode, reaching an in-app tier only writes a log line.
 - **A flood locks the clinic out.** Anyone who can reach the front door and
-  floods a throttled route blocks that route for the clinic too. At the WAF
-  the block lasts as long as the flood; in the application it lasts until
-  the 60-second window turns over. This matters most on an internet-exposed
-  front door. An EMR reachable only from the clinic LAN or VPN largely
-  avoids it.
+  floods a route the WAF throttles blocks that route for the clinic too, for
+  as long as the flood lasts. An enforcing in-app limiter would add the same
+  effect at far lower volume: 31 `/login` requests a minute from outside
+  would refuse the clinic's logins until the 60-second window turns over.
+  That is why the in-app limiter only logs here. This matters most on an
+  internet-exposed front door. An EMR reachable only from the clinic LAN or
+  VPN largely avoids it.
 - **The logs record the shared address**, not the client's. This applies to
   the WAF access log, Tomcat's access log and the audit trail (risk register
   row 17).
 
-If clinic staff hit a tier, you have two options:
+**Turning in-app enforcement on.** Switch the in-app limiter to enforce only
+once client addresses are preserved (below), or when the front door is
+reachable only from the clinic LAN or VPN. It takes two steps, because
+`carlos.properties` is rendered once and then operator-owned:
 
-- **Raise the tier.** Edit the `WAF_RATE_LIMIT_*` lines of the installed
-  `carlos.properties` (operator-owned), then `carlos-ctl play`.
-- **Switch the in-app limiter to log-only.** The in-app 429s become log
-  lines, and the WAF zones stay on. Two steps, because `carlos.properties`
-  is rendered once and then operator-owned:
-  1. Set `WAF_RATE_LIMIT_MODE=detect` in the installed
-     `$EMR_HOME/container/conf/carlos/carlos.properties`, then run
-     `carlos-ctl play`. The play restarts the app pod, and CARLOS reads the
-     file again.
-  2. Set `carlos_rate_limit_mode: detect` in host_vars too. It changes
-     nothing on this install, but a reinstall renders the file with it.
+1. Set `WAF_RATE_LIMIT_MODE=enforce` in the installed
+   `$EMR_HOME/container/conf/carlos/carlos.properties`, then run
+   `carlos-ctl play`. The play restarts the app pod, and CARLOS reads the
+   file again.
+2. Set `carlos_rate_limit_mode: enforce` in host_vars too. It changes nothing
+   on this install, but a reinstall renders the file with it.
 
-  If you do only step 2, the play prints a NOTE that the installed file
-  still enforces. The same applies to `carlos_rate_limit_enabled: false` and
-  `WAF_RATE_LIMIT_ENABLED=false`. To undo either, set the line back to
-  `enforce` or `true` and run `carlos-ctl play`.
+If you do only step 2, the play prints a WARNING that the installed file only
+logs. If you do only step 1, every play prints a NOTE that the installed file
+enforces while host_vars ask for detect. If clinic staff then hit a tier,
+raise it: edit the `WAF_RATE_LIMIT_*` lines of the installed
+`carlos.properties`, then `carlos-ctl play`. To go back to logging only, set
+`detect` in both places. `carlos_rate_limit_enabled: false` with
+`WAF_RATE_LIMIT_ENABLED=false` turns the in-app limiter off altogether, its
+log lines included.
 
 **Getting real client addresses back.** podman 6.0 added an experimental
 forwarder that keeps the client's address. To use it, set this in the
@@ -1851,7 +1870,7 @@ can find every accepted risk and every knob that changes it in one place.
 | 14 | **Maven dependency cache** (`--mount=type=cache`) survives `podman build --no-cache` — a dependency fetched in a prior build is reused without re-verification. For a fully pristine audited release, wipe the build cache volume first (`podman system prune --build-cache`, service user) so the dependency-lock check resolves a fresh tree | Containerfile comments; build docs | wipe the cache before a release build |
 | 15 | **`tini`/`unzip` install unpinned** inside the digest-pinned base (same-distro-snapshot versions vary as the repo moves) and the images build with `-DskipTests` (upstream CI is the test authority; the post-build smoke + `rebuild` readiness gate the deploy path) | Containerfile comments | accepted — the digest-pinned base bounds the drift |
 | 16 | **Manual `mariadb-hot` physical snapshots are never reaped** — retention is the operator's (the disk monitor and the reclaim order below are the backstop) | Native MariaDB physical backups section; disk-reclaim order | delete analysed snapshots by hand |
-| 17 | **Client addresses are not preserved** under the rootless engine (podman `rootlessport`): the WAF, Tomcat and the audit trail record one shared edge-network address for every client, and every per-address throttle (nginx zones, the in-app rate-limit tiers, the login lockout) is one budget shared by the whole clinic and anyone who can reach the front door. An outsider who floods a credential route also 429s the clinic's logins until the flood stops or the window turns over | [Front-door throttling](#front-door-throttling); `conf/waf/nginx-limits.conf` | keep the front door off the internet (LAN/VPN); podman ≥ 6.0 `rootless_port_forwarder = "pasta"` (experimental) restores client addresses; raise a tier, or set `WAF_RATE_LIMIT_MODE=detect`, in the installed `carlos.properties`, then `carlos-ctl play` |
+| 17 | **Client addresses are not preserved** under the rootless engine (podman `rootlessport`): the WAF, Tomcat and the audit trail record one shared edge-network address for every client, and every per-address throttle (nginx zones, the in-app rate-limit tiers, the login lockout) is one budget shared by the whole clinic and anyone who can reach the front door. An outsider who floods a credential route also 429s the clinic's logins until the flood stops; one who sends about one call a second to `/ws/rs/soapTokens` holds SOAP token revocation at 429 | [Front-door throttling](#front-door-throttling); `conf/waf/nginx-limits.conf` | keep the front door off the internet (LAN/VPN); podman ≥ 6.0 `rootless_port_forwarder = "pasta"` (experimental) restores client addresses; the in-app limiter only logs by default (`carlos_rate_limit_mode: detect`), so its tiers refuse nothing; change the account's password when revocation answers 429 |
 
 Review cadence suggestion: re-read this table (and re-run `carlos-ctl check`
 + `alert-test`) at every major upgrade and at least annually, and record the
@@ -2616,11 +2635,12 @@ Behavior changes an existing install should review before/after pulling:
 
     The play prints a drift WARNING for the three conf files. For
     `carlos.properties` it warns when the installed file turns the in-app
-    limiter off, leaves it log-only or sets a non-empty `login_local_ip`.
+    limiter off, leaves it log-only while `carlos_rate_limit_mode` asks for
+    `enforce`, or sets a non-empty `login_local_ip`.
     It reads the file as CARLOS does: `key value` and `key: value` lines
     count, the last duplicate wins, only `true`, `yes` or `on` (any case)
     turn the limiter on, and only `enforce` (any case) answers 429. A
-    host_vars `carlos_rate_limit_mode: detect` or
+    host_vars `carlos_rate_limit_mode: detect` (the default) or
     `carlos_rate_limit_enabled: false` that the installed file does not
     reflect gets a NOTE (see
     [Front-door throttling](#front-door-throttling)). The DrugRef image
@@ -2629,7 +2649,8 @@ Behavior changes an existing install should review before/after pulling:
   - **Why `carlos.properties` matters.** The old template's explicit
     `WAF_RATE_LIMIT_ENABLED=false` and `login_local_ip=192.168` override
     the WAR's enforcing, empty defaults. Until you merge them, the in-app
-    limiter stays off. The nginx throttles apply either way.
+    limiter stays off; the merged block turns it on in detect mode. The
+    nginx throttles apply either way.
   - **The stale `login_local_ip=192.168`.** While every client arrives as
     the 10.x gateway, it matches nobody. Once client addresses are
     preserved, it would exempt real 192.168 clients. Before this change any

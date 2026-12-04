@@ -62,14 +62,15 @@
     msg: >-
       WARNING: {{ carlos_conf_dir }}/carlos/carlos.properties
       {{ _carlos_rate_posture | join('; ') }}. This file is operator-owned
-      (rendered once), so the current template's values — rate limiting
-      enabled in enforce mode at the WAR's tiers, login_local_ip empty — did
-      NOT reach it. Behind this WAF every client can arrive from one shared
-      10.x gateway address (README "Front-door throttling"), so a
-      login_local_ip prefix either matches nobody or treats everyone as
-      local (no brute-force lockout, the account's local PIN rule). Merge
-      the "Rate Limiting" block and the login_local_ip line from
-      ansible/roles/carlos_podman/templates/carlos.properties.j2, then play.
+      (rendered once), so the current template's values — the in-app limiter
+      on, in {{ carlos_rate_limit_mode }} mode, at the WAR's tiers,
+      login_local_ip empty — did NOT reach it. Behind this WAF every client
+      can arrive from one shared 10.x gateway address (README "Front-door
+      throttling"), so a login_local_ip prefix either matches nobody or
+      treats everyone as local (no brute-force lockout, the account's local
+      PIN rule). Merge the "Rate Limiting" block and the login_local_ip line
+      from ansible/roles/carlos_podman/templates/carlos.properties.j2, then
+      play.
   when: _carlos_rate_posture | default([]) | length > 0
 
 - name: Note when host_vars turn the in-app limiter down but the installed carlos.properties does not

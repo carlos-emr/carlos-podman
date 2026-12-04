@@ -1217,9 +1217,11 @@ referral_no.pattern=^[a-zA-Z0-9]*$
 # ---------------------------------------------------------------------------
 # Rate Limiting (NIST SP 800-53 SC-5 / OWASP CRS 912xxx)
 # ---------------------------------------------------------------------------
-# CARLOS's RateLimitFilter, ON and ENFORCING. Every value below matches
-# the WAR's own src/main/resources/carlos.properties default; keep them in step
-# when that file changes. The WAF in front adds its own per-address throttles
+# CARLOS's RateLimitFilter, ON, and by default in DETECT mode (log only)
+# where the WAR's own default enforces: see WHOSE ADDRESS IS COUNTED below.
+# Every other value below matches the WAR's own
+# src/main/resources/carlos.properties default; keep them in step when that
+# file changes. The WAF in front adds its own per-address throttles
 # on the credential and API routes (conf/waf/nginx-limits.conf); this is the
 # second, in-application layer behind them. The ENABLED and MODE lines come
 # from the role variables carlos_rate_limit_enabled / carlos_rate_limit_mode
@@ -1238,11 +1240,13 @@ referral_no.pattern=^[a-zA-Z0-9]*$
 # client: rootlessport, podman's default port forwarder through 6.1, rewrites
 # the source. So each counter below is shared by the whole clinic AND anyone
 # on the internet who can reach the front door — the same position as a
-# clinic behind one NAT, which is what the WAR's values are sized for, but an
-# outsider who exhausts a tier (31 /login POSTs a minute) also 429s the
-# clinic's logins until the window turns over. README "Front-door
-# throttling" covers the experimental pasta forwarder (podman 6.0 and later)
-# that restores real client addresses.
+# clinic behind one NAT, which is what the WAR's values are sized for, but in
+# ENFORCE mode an outsider who exhausts a tier (31 /login POSTs a minute) also
+# 429s the clinic's logins until the window turns over. That is why
+# carlos_rate_limit_mode defaults to detect: a request over a tier is logged
+# and still served. Set enforce once client addresses are preserved (README
+# "Front-door throttling" covers the experimental pasta forwarder, podman 6.0
+# and later), or the front door is reachable only from the clinic LAN or VPN.
 WAF_TRUSTED_PROXY_IPS=
 WAF_TRUSTED_PROXY_CIDRS=
 
