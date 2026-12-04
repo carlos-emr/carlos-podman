@@ -25,10 +25,14 @@ one it refuses, so this follows nginx:
   `limit_conn NAME N` applies NAME, at http, server or location level. Names
   keep their case.
 
-default.conf.template is a template. The image renders it with envsubst, which
-moves no word boundary for the names it substitutes, and with PROXY_SSL=on it
-turns the bare PROXY_SSL_CONFIG line into an include. This reader makes that
-same replacement before it reads the text.
+default.conf.template is a template. With PROXY_SSL=on the image turns the bare
+PROXY_SSL_CONFIG line into an include, and this reader makes that same
+replacement before it reads the text. It leaves the image's envsubst step
+undone, so a '${NAME}' reads as one word where nginx may read several: the
+values the role sets there are host names, ports, paths and space-separated
+lists (the server aliases, the TLS protocols), which can add words inside the
+directive that holds them. A value of that shape holds no ';', brace, quote or
+'#', so it moves no directive and no zone name.
 
 Only `carlos_nginx_zones` is exposed as a filter. It returns zone names and
 nginx's error text, never the files' contents.
