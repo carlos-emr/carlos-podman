@@ -16,7 +16,7 @@
 # the URL string, so a rebuild of the same branch ref can reuse a stale tarball
 # — `carlos-ctl build`/`rebuild` pass --no-cache by default (and warn on
 # non-SHA refs). Base images are pinned tag@digest (re-resolve with skopeo
-# when bumping the tag; digests resolved 2026-07).
+# when bumping the tag; digests resolved 2026-12, Tomcat 11.0.29).
 ARG DRUGREF_REF=master
 # WAR-artifact mode — same mechanism as the CARLOS Containerfile: when a
 # GitHub release publishes a prebuilt WAR (drugref2.war on current releases),
