@@ -1251,9 +1251,11 @@ WAF_RATE_LIMIT_ENABLED={{ carlos_rate_limit_enabled | bool | ternary('true', 'fa
 # Mode: "enforce" (block with 429) or "detect" (log only, don't block)
 WAF_RATE_LIMIT_MODE={{ carlos_rate_limit_mode }}
 
-# Global default: every path not matched by a tier, static assets included. A
-# flood backstop sized for a clinic whose staff share one address (an EMR
-# page pulls dozens of scripts, styles and images), not a per-user limit.
+# Global default: every request from an address counts here, static assets
+# included, and a request whose path matches a tier below must pass both this
+# counter and the tier's. A flood backstop sized for a clinic whose staff share
+# one address (an EMR page pulls dozens of scripts, styles and images), not a
+# per-user limit.
 WAF_RATE_LIMIT_DEFAULT_REQUESTS=3000
 WAF_RATE_LIMIT_DEFAULT_WINDOW_SECONDS=60
 
