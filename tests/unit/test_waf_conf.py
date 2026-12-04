@@ -491,7 +491,8 @@ def test_zone_check_refuses_before_the_play_moves_any_data() -> None:
     data_moves = [i for i, name in enumerate(names) if name.startswith("Rename ")]
     assert data_moves, "the document-store renames are expected in instance.yml"
     assert check < min(data_moves)
-    assert check < names.index("Install verbatim conf files (never overwritten — local edits survive)")
+    install = names.index("Install verbatim conf files (never overwritten — local edits survive)")
+    assert check < install
     assert check < names.index("Render the pod specs")
 
 
