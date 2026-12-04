@@ -1393,14 +1393,24 @@ Debian package (`debian/assets/modsecurity/` in carlos-emr/carlos):
   refused every chunk, and no CDS import could be uploaded through the front
   door.
 - **CRS exclusions.** `RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf` exempts
-  `ARGS:CSRF-TOKEN` and the exact `JSESSIONID` cookie from the SQLi/XSS rule
-  groups.
+  the exact `JSESSIONID` cookie from the SQLi/XSS rule groups, as Debian
+  does.
+- **The CSRF token.** CSRFGuard's token (`CSRF-TOKEN`) is upper-case letters
+  and digits in dash-separated groups of four. From paranoia 3 its dashes
+  score as SQL characters (CRS 942431/942432); at paranoia 4 they refuse
+  every form POST. Debian exempts the argument from the SQLi/XSS groups at
+  configuration time, which covers any value on every route. CSRFGuard checks
+  the token only on POST, PUT, DELETE and PATCH, and not on `/ws/…`, `/login`,
+  `/index` or `/logout`, so on a GET a payload in `CSRF-TOKEN` reached the
+  application uninspected. Here `REQUEST-900` (rules 10150 and 10151)
+  exempts it for one request, and only when every `CSRF-TOKEN` value has the
+  token's shape. Any other value is inspected like any other argument.
 
 The two rule files are mounted into the image's `/opt/owasp-crs/rules/`,
 which it loads after `crs-setup.conf` in file-name order: `REQUEST-900`
-before every CRS rule, `RESPONSE-999` after all of them. Rule ids are
+before every CRS rule, `RESPONSE-999` after all of them. The CDS rule ids are
 Debian's (10131 to 10133), so an audit-log entry names the same rule on both
-deployments.
+deployments; 10150 and 10151 exist only here.
 
 ## The observability pod is optional
 
@@ -2533,8 +2543,10 @@ Behavior changes an existing install should review before/after pulling:
     and not overwritten:
     - `rejectSuspiciousURIs` in `conf/tomcat/server.xml`;
     - `rejectSuspiciousURIs` in `conf/drugref/server.xml`;
-    - the CSRF-TOKEN/JSESSIONID exclusions in
-      `conf/waf/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf`;
+    - the JSESSIONID exclusion in
+      `conf/waf/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf` (the CSRF-token
+      exemption arrives with `REQUEST-900`; if your copy of `RESPONSE-999`
+      exempts `ARGS:CSRF-TOKEN` outright, delete those lines);
     - the `Rate Limiting` block of `carlos.properties`;
     - the empty `login_local_ip` in `carlos.properties`.
 

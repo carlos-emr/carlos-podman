@@ -21,7 +21,9 @@ conf/tomcat/server.xml) and the templates that wire them in. They pin:
   CRS exclusions and the request body/content-type settings;
 - the CRS policy the Debian package sets: the argument limit, the allowed
   HTTP methods and the CDS chunk upload's octet-stream exception, whose
-  route/method/content-type scoping is evaluated against a request table.
+  route/method/content-type scoping is evaluated against a request table;
+- the CSRF-TOKEN exemption, which REQUEST-900 grants per request and only to
+  a value with CSRFGuard's token shape, evaluated against a value table.
 
 The behaviour itself was checked against the pinned image (nginx -t plus live
 requests) when these files were written; these tests keep the files from
@@ -446,20 +448,24 @@ def test_every_tomcat_connector_rejects_suspicious_uris(server_xml: Path, minimu
         assert c.get("relaxedQueryChars") is None, c.get("port")
 
 
-def test_crs_exclusions_are_the_anchored_debian_ones() -> None:
+def test_global_crs_exclusions_are_the_anchored_session_cookie_only() -> None:
     rules = [
         line.split()
         for line in EXCLUSIONS.read_text(encoding="utf-8").splitlines()
         if line.strip() and not line.lstrip().startswith("#")
     ]
     for tag in ('"attack-sqli"', '"attack-xss"'):
-        assert ["SecRuleUpdateTargetByTag", tag, '"!ARGS:CSRF-TOKEN"'] in rules
         assert ["SecRuleUpdateTargetByTag", tag, '"!REQUEST_COOKIES:/^JSESSIONID$/"'] in rules
     code = " ".join(" ".join(r) for r in rules)
     # CSRFGuard's session key never appears in a request, and an unanchored
     # cookie name would blind the groups to any cookie CONTAINING it.
     assert "OWASP_CSRFTOKEN" not in code
     assert "/JSESSIONID/" not in code
+    # A config-time exclusion cannot look at the request: it would exempt any
+    # VALUE of CSRF-TOKEN on every route and method, including the GETs and
+    # unprotected routes CSRFGuard never validates. The token is exempted per
+    # request in REQUEST-900, and only when it has the token's own shape.
+    assert "CSRF-TOKEN" not in code
 
 
 # --- CRS policy: Debian parity ----------------------------------------------------
@@ -556,7 +562,14 @@ class OpaqueBody:
 
 # ModSecurity's view of one request, as the rules below read it.
 class Request:
-    def __init__(self, uri: str, method: str, headers: List[Tuple[str, str]], body: int) -> None:
+    def __init__(
+        self,
+        uri: str,
+        method: str,
+        headers: List[Tuple[str, str]],
+        body: int,
+        form: Optional[List[Tuple[str, str]]] = None,
+    ) -> None:
         path, _, query = uri.partition("?")
         self.vars = {
             "REQUEST_METHOD": [method],
@@ -565,12 +578,18 @@ class Request:
             "REQUEST_FILENAME": [unquote(path)],
             "REQUEST_BODY": [OpaqueBody(body)],
         }
+        # collection keys match case-insensitively
+        args_get = [(k.lower(), v) for k, v in parse_qsl(query, keep_blank_values=True)]
+        args_post = [(k.lower(), v) for k, v in form or []]
         self.collections = {
-            # collection keys match case-insensitively
-            "ARGS_GET": [(k.lower(), v) for k, v in parse_qsl(query, keep_blank_values=True)],
+            "ARGS_GET": args_get,
+            "ARGS_POST": args_post,
+            "ARGS": args_get + args_post,
             "REQUEST_HEADERS": [(k.lower(), v) for k, v in headers],
         }
         self.tx: Dict[str, str] = {}
+        # ctl: actions the rules ran, in order (they change this transaction only)
+        self.ctl: List[str] = []
 
     def values(self, target: str) -> list:
         name, _, key = target.lstrip("&").partition(":")
@@ -595,13 +614,23 @@ def _transform(value, rule: SecRule) -> str:
     return value
 
 
+def _pcre(pattern: str) -> str:
+    """A rule's @rx pattern in Python's dialect (PCRE's \\z is Python's \\Z)."""
+    # PCRE's own \Z also matches before a final newline; Python's does not.
+    assert "\\Z" not in pattern, f"unmodelled anchor \\Z in {pattern}"
+    return pattern.replace("\\z", "\\Z")
+
+
 def _operator_matches(operator: str, value: str) -> bool:
     negated = operator.startswith("!")
     name, _, arg = operator.lstrip("!").partition(" ")
     if name == "@streq":
         hit = value == arg
     elif name == "@rx":
-        hit = re.search(arg, value) is not None
+        # libmodsecurity compiles every @rx with DOTALL and MULTILINE (checked
+        # against the pinned image): ^ and $ also match at each line break
+        # inside the value, so only \A and \z anchor the whole value.
+        hit = re.search(_pcre(arg), value, re.DOTALL | re.MULTILINE) is not None
     elif name == "@eq":
         hit = int(value or 0) == int(arg)
     elif name == "@gt":
@@ -622,6 +651,7 @@ def _apply(chain: List[SecRule], request: Request) -> Optional[str]:
             # %{tx.name} macros expand to the transaction's current value
             value = re.sub(r"%\{tx\.([a-z_]+)\}", lambda m: request.tx.get(m.group(1), ""), value)
             request.tx[name.lower().split(".", 1)[1]] = value
+        request.ctl.extend(rule.action("ctl"))
     head = chain[0]
     return head.action("status")[0] if "deny" in head.flags else None
 
@@ -755,16 +785,24 @@ def test_cds_chunk_exception_is_debians_rule() -> None:
 
 
 def test_before_crs_file_removes_no_crs_rule() -> None:
-    # The exception widens one transaction's content-type list. It must never
-    # switch a CRS rule off: 920420 and every other target stay inspected.
+    # The CDS exception widens one transaction's content-type list; the
+    # CSRF-TOKEN gate takes one argument out of two tag groups for one
+    # transaction. Neither may switch a CRS rule off: 920420 and every other
+    # rule and target stay inspected.
     code = " ".join(
         line
         for line in BEFORE_CRS.read_text(encoding="utf-8").splitlines()
         if not line.lstrip().startswith("#")
     )
-    assert "ctl:" not in code
     assert "SecRuleRemove" not in code
     assert "SecRuleUpdateTarget" not in code
+    ctls = [
+        ctl for chain in _rule_chains(BEFORE_CRS) for rule in chain for ctl in rule.action("ctl")
+    ]
+    assert sorted(ctls) == [
+        "ruleRemoveTargetByTag=attack-sqli;ARGS:CSRF-TOKEN",
+        "ruleRemoveTargetByTag=attack-xss;ARGS:CSRF-TOKEN",
+    ]
     # The global list stays without it.
     assert "application/octet-stream" not in _pod_env("ALLOWED_REQUEST_CONTENT_TYPE")
 
@@ -794,3 +832,107 @@ def test_crs_rule_files_are_mounted_where_the_crs_loads_them() -> None:
     tasks = INSTANCE_TASKS.read_text(encoding="utf-8")
     # installed AND drift-checked
     assert len(re.findall(rf"(?m)^\s+- waf/{re.escape(BEFORE_CRS.name)}$", tasks)) == 2
+
+
+# --- the CSRFGuard token: exempt per request, only in the token's own shape ---------
+# CSRFGuard 4.5 (org.owasp.csrfguard.util.RandomGenerator) draws TokenLength
+# characters from A-Z and 0-9 and puts a '-' after every fourth one, so the
+# CARLOS token (TokenLength=32) is eight groups of four. The real-engine run
+# that pinned this: at paranoia 4 every such token trips 942431/942432 (the
+# dashes count as "restricted SQL characters"), which is why the exclusion
+# exists at all; a value of any other shape is inspected like any argument.
+_TOKEN_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+TOKEN_EXEMPT = {
+    ("attack-sqli", "ARGS:CSRF-TOKEN"),
+    ("attack-xss", "ARGS:CSRF-TOKEN"),
+}
+INSPECTED: set = set()
+
+
+def _token_shaped(length: int) -> str:
+    """A value with CSRFGuard's token shape: `length` characters, dashed by fours."""
+    chars = "".join(_TOKEN_ALPHABET[(i * 7) % len(_TOKEN_ALPHABET)] for i in range(length))
+    return "-".join(chars[i : i + 4] for i in range(0, length, 4))
+
+
+def _token_exemptions(form: List[Tuple[str, str]], query: str = "", method: str = "POST") -> set:
+    """The (tag, target) pairs REQUEST-900 takes out of inspection for one request."""
+    uri = "/carlos/provider/x" + (f"?{query}" if query else "")
+    headers = [("Content-Type", "application/x-www-form-urlencoded")]
+    request = Request(uri, method, headers, 0, form=form)
+    for chain in _rule_chains(BEFORE_CRS):
+        if chain[0].directive == "SecRule" and chain[0].action("phase") == ["2"]:
+            assert _apply(chain, request) is None, "a phase-2 rule refused an ordinary request"
+    exempt = set()
+    for ctl in request.ctl:
+        action, _, spec = ctl.partition("=")
+        assert action == "ruleRemoveTargetByTag", ctl
+        tag, _, target = spec.partition(";")
+        exempt.add((tag, target))
+    return exempt
+
+
+def _named(value: str) -> List[Tuple[str, str]]:
+    return [("CSRF-TOKEN", value), ("note", "hello")]
+
+
+SQLI = "1' OR '1'='1' --"
+XSS = "<script>alert(1)</script>"
+TOKEN_CASES = [
+    ("csrfguard-token", _named(_token_shaped(32)), TOKEN_EXEMPT),
+    # TokenLength is an overlay knob: a last group shorter than four is valid
+    ("other-token-length", _named(_token_shaped(30)), TOKEN_EXEMPT),
+    ("one-group", _named(_token_shaped(4)), TOKEN_EXEMPT),
+    ("sqli", _named(SQLI), INSPECTED),
+    ("xss", _named(XSS), INSPECTED),
+    ("lowercase", _named(_token_shaped(32).lower()), INSPECTED),
+    # libmodsecurity's MULTILINE: ^...$ would accept the token's own line
+    ("token-then-newline-payload", _named(_token_shaped(32) + "\n" + XSS), INSPECTED),
+    ("payload-then-newline-token", _named(SQLI + "\n" + _token_shaped(32)), INSPECTED),
+    ("token-then-crlf-payload", _named(_token_shaped(32) + "\r\n" + XSS), INSPECTED),
+    ("trailing-newline", _named(_token_shaped(32) + "\n"), INSPECTED),
+    ("trailing-space", _named(_token_shaped(32) + " "), INSPECTED),
+    ("double-dash", _named(_token_shaped(4) + "--" + _token_shaped(4)), INSPECTED),
+    ("leading-dash", _named("-" + _token_shaped(8)), INSPECTED),
+    ("trailing-dash", _named(_token_shaped(8) + "-"), INSPECTED),
+    ("five-character-group", _named(_token_shaped(5).replace("-", "")), INSPECTED),
+    ("empty", _named(""), INSPECTED),
+    ("second-value-is-a-payload", _named(_token_shaped(32)) + [("CSRF-TOKEN", XSS)], INSPECTED),
+    # ModSecurity matches collection keys case-insensitively
+    ("payload-under-lowercase-name", _named(_token_shaped(32)) + [("csrf-token", XSS)], INSPECTED),
+    ("no-token", [("note", "hello")], INSPECTED),
+]
+
+
+@pytest.mark.parametrize(
+    "form,expected", [c[1:] for c in TOKEN_CASES], ids=[c[0] for c in TOKEN_CASES]
+)
+def test_csrf_token_is_exempt_only_in_the_token_shape(form: list, expected: set) -> None:
+    assert _token_exemptions(form) == expected
+
+
+@pytest.mark.parametrize("method", ["GET", "POST"])
+def test_csrf_token_gate_reads_the_query_string_too(method: str) -> None:
+    # CSRFGuard validates only POST/PUT/DELETE/PATCH, and never /ws/*, /login,
+    # /index or /logout, so the gate cannot lean on it: it reads the value
+    # wherever the argument arrives, on every route and method.
+    assert _token_exemptions([], f"CSRF-TOKEN={_token_shaped(32)}", method) == TOKEN_EXEMPT
+    assert _token_exemptions([], f"CSRF-TOKEN={XSS}", method) == INSPECTED
+    assert _token_exemptions(_named(_token_shaped(32)), f"CSRF-TOKEN={XSS}", method) == INSPECTED
+
+
+def test_csrf_token_gate_rules() -> None:
+    chains = _rule_chains(BEFORE_CRS)
+    (shape,) = _chain(chains, "10150")
+    assert _selector(shape) == r"ARGS:CSRF-TOKEN !@rx \A(?:[A-Z0-9]{4}-)*[A-Z0-9]{1,4}\z"
+    assert shape.action("setvar") == ["tx.carlos_csrf_token_unexpected=1"]
+    head, link = _chain(chains, "10151")
+    assert [_selector(r) for r in (head, link)] == [
+        "&ARGS:CSRF-TOKEN @gt 0",
+        "&TX:carlos_csrf_token_unexpected @eq 0",
+    ]
+    for rule in (shape, head):
+        # phase 2: the body's arguments exist; before every CRS phase-2 rule
+        assert rule.action("phase") == ["2"]
+        assert {"pass", "nolog"} <= set(rule.flags)
+        assert "deny" not in rule.flags
