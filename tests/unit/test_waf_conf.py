@@ -402,7 +402,8 @@ def test_in_app_rate_limits_match_the_war_defaults() -> None:
     assert value("WAF_RATE_LIMIT_PATHS") == (
         "/login=30/60,/mfa/=30/60,/forcepasswordreset=10/60,"
         "/forcepasswordresetSubmit=10/60,/ws/LoginService=30/60,/ws/oauth/=60/60,"
-        "/lab/CMLlabUpload=30/60,/lab/newLabUpload=30/60,/ws/=1200/60"
+        "/lab/CMLlabUpload=30/60,/lab/newLabUpload=30/60,/ws/rs/soapTokens=30/60,"
+        "/ws/=1200/60"
     )
     # Loopback only: in-pod probes. Never the pod network the WAF comes from.
     assert value("WAF_RATE_LIMIT_EXEMPT_IPS") == "127.0.0.1,::1,0:0:0:0:0:0:0:1"
