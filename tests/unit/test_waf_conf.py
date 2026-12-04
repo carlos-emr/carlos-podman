@@ -331,6 +331,8 @@ def test_debian_parity_rates_and_bursts(conf: Directive) -> None:
     assert bursts["carlos_login"] == "burst=20"
     assert bursts["carlos_wsauth"] == "burst=20"
     assert bursts["carlos_wsapi"] == "burst=40"
+    assert bursts["carlos_wssoap"] == "burst=40"
+    assert bursts["carlos_wsrest"] == "burst=200"
 
 
 # --- the client address ----------------------------------------------------------

@@ -257,7 +257,7 @@ server {
     # a flood backstop, not a working limit. Must stay BEFORE the SOAP
     # catch-all below (nginx takes the first matching regex location).
     location ~* "^/carlos(;[^/]*)?/ws(;[^/]*)?/rs(;[^/]*)?(/|$)" {
-        limit_req zone=carlos_wsrest burst=100 nodelay;
+        limit_req zone=carlos_wsrest burst=200 nodelay;
         proxy_pass ${BACKEND};
     }
 
