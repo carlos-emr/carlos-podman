@@ -230,6 +230,7 @@ MACHINE_AUTH_ZONE = _zone("carlos_wsauth")
 WS_API_ZONE = _zone("carlos_wsapi")
 WS_SOAP_ZONE = _zone("carlos_wssoap")
 WS_REST_ZONE = _zone("carlos_wsrest")
+WS_REVOKE_ZONE = _zone("carlos_wsrevoke")
 
 ROUTES = [
     # human credential routes, incl. the path-parameter and case variants
@@ -257,6 +258,15 @@ ROUTES = [
     ("/carlos/ws/rs/forms/allEncounterForms", WS_REST_ZONE),
     ("/carlos/ws;x/rs;y/demographics", WS_REST_ZONE),
     ("/carlos/ws/rs", WS_REST_ZONE),
+    # SOAP token revocation has a zone of its own, so the rest of /ws/rs from the
+    # same address cannot use up the budget an administrator needs to revoke
+    ("/carlos/ws/rs/soapTokens", WS_REVOKE_ZONE),
+    ("/carlos/ws/rs/soapTokens/", WS_REVOKE_ZONE),
+    ("/carlos/ws;x/rs;y/soapTokens;z", WS_REVOKE_ZONE),
+    ("/carlos;jsessionid=AB12/ws/rs/soapTokens", WS_REVOKE_ZONE),
+    ("/CARLOS/WS/RS/SOAPTOKENS", WS_REVOKE_ZONE),
+    ("/carlos/ws/rs/soapTokensx", WS_REST_ZONE),
+    ("/carlos/ws/rs/x/soapTokens", WS_REST_ZONE),
     # every other SOAP service
     ("/carlos/ws/DemographicService", WS_SOAP_ZONE),
     ("/carlos/ws", WS_SOAP_ZONE),
@@ -321,6 +331,7 @@ def test_debian_parity_rates_and_bursts(conf: Directive) -> None:
         "carlos_wsapi": "20r/s",
         "carlos_wssoap": "20r/s",
         "carlos_wsrest": "50r/s",
+        "carlos_wsrevoke": "1r/s",
     }
     bursts: Dict[str, str] = {}
     for d in conf.walk():
@@ -333,6 +344,7 @@ def test_debian_parity_rates_and_bursts(conf: Directive) -> None:
     assert bursts["carlos_wsapi"] == "burst=40"
     assert bursts["carlos_wssoap"] == "burst=40"
     assert bursts["carlos_wsrest"] == "burst=200"
+    assert bursts["carlos_wsrevoke"] == "burst=20"
 
 
 # --- the client address ----------------------------------------------------------

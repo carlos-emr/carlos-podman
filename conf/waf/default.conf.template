@@ -252,6 +252,17 @@ server {
         proxy_pass ${BACKEND};
     }
 
+    # --- SOAP token revocation: /carlos/ws/rs/soapTokens ----------------------
+    # Part of the session REST API, but with a zone of its own so the rest of
+    # /ws/rs from the same address cannot use up the budget an administrator
+    # needs to revoke a stolen token. Must stay BEFORE the /ws/rs block below
+    # (first matching regex location wins); a path that misses it still falls
+    # into that block, so it is never unthrottled.
+    location ~* "^/carlos(;[^/]*)?/ws(;[^/]*)?/rs(;[^/]*)?/soapTokens(;[^/]*)?(/|$)" {
+        limit_req zone=carlos_wsrevoke burst=20 nodelay;
+        proxy_pass ${BACKEND};
+    }
+
     # --- session REST API: /carlos/ws/rs/ -------------------------------------
     # Called by the browser UI itself, so its zone is the most generous one —
     # a flood backstop, not a working limit. Must stay BEFORE the SOAP

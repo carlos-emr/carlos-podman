@@ -1252,6 +1252,7 @@ package's nginx site:
 | `carlos_wsauth` | `/ws/LoginService`, `/ws/oauth/initiate`, `/ws/oauth/token` | 10 r/s, 20 | 12 |
 | `carlos_wsapi` | `/ws/services/…`, `/ws/oauth/authorize` | 20 r/s, 40 | — |
 | `carlos_wsrest` | `/ws/rs/…` (the session REST API the UI itself calls) | 50 r/s, 200 | — |
+| `carlos_wsrevoke` | `/ws/rs/soapTokens` (SOAP token revocation, kept apart so the rest of `/ws/rs` cannot use up its budget) | 1 r/s, 20 | — |
 | `carlos_wssoap` | every other `/ws/…` SOAP service | 20 r/s, 40 | — |
 
 Excess requests get **429** (logged to the `waf-error` stream), not nginx's
