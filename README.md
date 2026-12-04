@@ -1261,9 +1261,11 @@ default 503. Everything else has no edge limit.
 Every zone counts per address and before CARLOS checks who is asking, so a
 flood aimed at `/ws/rs/soapTokens` itself, from an administrator's own address,
 can still exhaust its budget. If a SOAP token revocation answers 429, change the
-account's password or set its expiry date (Administration > User Management >
-Search/Edit/Delete Security Records). Either one invalidates every SOAP token
-the account holds, and neither page is under that limit. The same template also
+account's password, or set its expiry date to today or earlier (Administration >
+User Management > Search/Edit/Delete Security Records). Either one invalidates
+every SOAP token the account holds, and neither page is under that limit. A
+future expiry date does not: tokens stay valid until that date arrives. The same
+template also
 refuses, at the edge:
 
 - `/carlos/monitoring` (JavaMelody) and `/carlos/ws/SystemInfoService`: 404.
