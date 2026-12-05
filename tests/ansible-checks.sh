@@ -1333,6 +1333,7 @@ zonepair_run() {  # zonepair_run <emr_home> <log> [ansible-playbook args]
     # the service user owns the installed files after a play.
     ANSIBLE_ROLES_PATH="$ROOT/ansible/roles" \
         ansible-playbook -i localhost, -e "carlos_emr_home=$home" \
+        -e carlos_service_user=zonepair-service -e "_carlos_sweep_subuid_file=$WORK/zonepair-no-subuid" \
         -e "carlos_service_uid=$(id -u)" -e "carlos_service_gid=$(id -g)" \
         "$@" "$zonepair_play" > "$log" 2>&1
 }
@@ -1593,14 +1594,17 @@ fi
 #     sweep later in the play keeps it.
 zp_owner="$(id -u)"
 [[ "$zp_owner" == 0 ]] && zp_owner=4242
+zp_service_uid=$((zp_owner + 1))
+printf 'zonepair-service:%s:1\n' "$zp_owner" > "$WORK/zonepair-subuid-keeps"
+printf 'zonepair-service:%s:1\n' "$zp_service_uid" > "$WORK/zonepair-subuid-sweeps"
 zp_dir="$(zonepair_seed zonepair-mapped)"
 install -m 0640 "$shipped_limits" "$zp_dir/nginx-limits.conf"
 if [[ "$(id -u)" == 0 ]]; then
     chown 4242:4242 "$zp_dir/nginx-limits.conf"
 fi
 if ! zonepair_run "$WORK/zonepair-mapped" "$WORK/zonepair-mapped.log" \
-        -e carlos_service_uid=4243 -e carlos_service_gid=4243 \
-        -e "{\"carlos_service_subuid_range\": [$zp_owner, 1]}" || \
+        -e "carlos_service_uid=$zp_service_uid" -e "carlos_service_gid=$zp_service_uid" \
+        -e "_carlos_sweep_subuid_file=$WORK/zonepair-subuid-keeps" || \
    ! grep -qF "WARNING: $zp_dir/nginx-limits.conf has mode 0640" "$WORK/zonepair-mapped.log"; then
     echo "FAIL: a mounted WAF file whose owner may be the WAF's nginx was not passed with a WARNING:"
     tail -20 "$WORK/zonepair-mapped.log"
@@ -1611,7 +1615,10 @@ fi
 #     the service user AND its group, so an owner or group that may have let
 #     the WAF read the file is gone by the WAF's next start. Here the owner is
 #     outside the range, for a file at the mounted path and for one that a
-#     link there reaches inside waf/. Both are named, and neither is changed.
+#     link there reaches inside waf/. A zero-padded UID identifies the first
+#     grant, before a grant by name that would preserve both files' ownership.
+printf '0%s:%s:1\nzonepair-service:%s:1\n' "$zp_service_uid" "$zp_service_uid" "$zp_owner" \
+    > "$WORK/zonepair-subuid-first-numeric"
 zp_dir="$(zonepair_seed zonepair-swept)"
 install -m 0640 "$shipped_limits" "$zp_dir/nginx-limits.conf"
 mkdir "$zp_dir/site"
@@ -1628,8 +1635,8 @@ zp_gid="$(stat -c %g "$zp_dir/nginx-limits.conf")"
 zp_uname="$(getent passwd "$zp_uid" | cut -d: -f1 || true)"
 zp_gname="$(getent group "$zp_gid" | cut -d: -f1 || true)"
 if zonepair_run "$WORK/zonepair-swept" "$WORK/zonepair-swept.log" \
-        -e carlos_service_uid=4243 -e carlos_service_gid=4243 \
-        -e "{\"carlos_service_subuid_range\": [$((zp_owner + 1)), 1]}" || \
+        -e "carlos_service_uid=$zp_service_uid" -e "carlos_service_gid=$zp_service_uid" \
+        -e "_carlos_sweep_subuid_file=$WORK/zonepair-subuid-first-numeric" || \
    ! grep -qF "$zp_dir/nginx-limits.conf has mode 0640" "$WORK/zonepair-swept.log" || \
    ! grep -qF "$zp_dir/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf has mode 0640" \
        "$WORK/zonepair-swept.log" || \
@@ -1646,9 +1653,8 @@ elif [[ "$(stat -c %a "$zp_dir/nginx-limits.conf")" != 640 ]] || \
     echo "FAIL: the WAF readability check changed a mounted WAF file"
     fail=1
 fi
-# 2p. Warned, not refused: the sweep walks waf/ without following links, so a
-#     file that a link there reaches outside waf/ keeps its owner, who may be
-#     the WAF's nginx (as in 2n).
+# 2p. Warned: the sweep cannot reach a file outside its roots through a
+#     symlink under waf/, so its owner can still be the WAF's nginx.
 zp_dir="$(zonepair_seed zonepair-linked-out)"
 mkdir "$WORK/zonepair-linked-out/elsewhere"
 install -m 0640 "$shipped_limits" "$WORK/zonepair-linked-out/elsewhere/nginx-limits.conf"
@@ -1657,10 +1663,10 @@ if [[ "$(id -u)" == 0 ]]; then
     chown 4242:4242 "$WORK/zonepair-linked-out/elsewhere/nginx-limits.conf"
 fi
 if ! zonepair_run "$WORK/zonepair-linked-out" "$WORK/zonepair-linked-out.log" \
-        -e carlos_service_uid=4243 -e carlos_service_gid=4243 \
-        -e "{\"carlos_service_subuid_range\": [$((zp_owner + 1)), 1]}" || \
+        -e "carlos_service_uid=$zp_service_uid" -e "carlos_service_gid=$zp_service_uid" \
+        -e "_carlos_sweep_subuid_file=$WORK/zonepair-subuid-sweeps" || \
    ! grep -qF "WARNING: $zp_dir/nginx-limits.conf has mode 0640" "$WORK/zonepair-linked-out.log"; then
-    echo "FAIL: a mounted WAF file a link reaches outside waf/, which the sweep keeps, was not passed with a WARNING:"
+    echo "FAIL: a mounted WAF file a link reaches outside the sweep roots was not passed with a WARNING:"
     tail -20 "$WORK/zonepair-linked-out.log"
     fail=1
 fi
@@ -1688,6 +1694,26 @@ if zonepair_run "$WORK/zonepair-directory" "$WORK/zonepair-directory.log" || \
        "$WORK/zonepair-directory.log"; then
     echo "FAIL: a directory at an exclusion file's path was NOT refused, named:"
     tail -20 "$WORK/zonepair-directory.log"
+    fail=1
+fi
+# 2s. Refused: a WAF symlink points to a restricted file in another sweep
+#     root. The sweep reaches the target through tomcat/, not through waf/.
+zp_dir="$(zonepair_seed zonepair-linked-swept)"
+zp_tomcat="$zp_dir/../tomcat"
+mkdir "$zp_tomcat"
+install -m 0640 "$shipped_limits" "$zp_tomcat/nginx-limits.conf"
+ln -s ../tomcat/nginx-limits.conf "$zp_dir/nginx-limits.conf"
+if [[ "$(id -u)" == 0 ]]; then
+    chown "$zp_owner:$zp_owner" "$zp_tomcat/nginx-limits.conf"
+fi
+if zonepair_run "$WORK/zonepair-linked-swept" "$WORK/zonepair-linked-swept.log" \
+        -e "carlos_service_uid=$zp_service_uid" -e "carlos_service_gid=$zp_service_uid" \
+        -e "_carlos_sweep_subuid_file=$WORK/zonepair-subuid-sweeps" || \
+   ! grep -qF "$zp_dir/nginx-limits.conf has mode 0640" "$WORK/zonepair-linked-swept.log" || \
+   ! grep -qF "the ownership sweep later in this play hands it to the service user" \
+       "$WORK/zonepair-linked-swept.log"; then
+    echo "FAIL: a restricted WAF symlink target in another sweep root was not refused:"
+    tail -20 "$WORK/zonepair-linked-swept.log"
     fail=1
 fi
 # 3. Accepted: a fresh host (nothing installed: the shipped pair), an operator

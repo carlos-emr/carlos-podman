@@ -287,29 +287,6 @@
       {{ ((getent_passwd | default({}))[carlos_service_user]
           | default(['x', '0', '0']))[2] }}
 
-- name: Record carlos_service_subuid_range (the subuid range the ownership sweep reads)
-  ansible.builtin.set_fact:
-    # [start, count] from the FIRST /etc/subuid line whose first field is the
-    # service user's name or uid, as the ownership sweep in instance.yml reads
-    # it (awk, first match), or [] when there is none. The WAF file check in
-    # waf_zone_pair.yml predicts the sweep from it.
-    carlos_service_subuid_range: >-
-      {{ [_fields[1] | int, _fields[2] | int]
-         if _fields | length > 2
-            and _fields[1] is match('[0-9]+$')
-            and _fields[2] is match('[0-9]+$')
-         else [] }}
-  vars:
-    _subuid_text: >-
-      {{ (_subid_files.results | default([])
-          | selectattr('item', 'equalto', 'subuid') | first | default({})).content
-         | default('') | b64decode }}
-    _fields: >-
-      {{ (_subuid_text.splitlines()
-          | select('match', '(' ~ (carlos_service_user | regex_escape) ~ '|'
-                   ~ (carlos_service_uid | string | regex_escape) ~ ')(:|$)')
-          | first | default('')).split(':') }}
-
 - name: Wait for the lingering user manager's runtime dir
   # Lingering starts user@<uid>.service asynchronously; everything pod-facing
   # needs its runtime dir, so wait briefly for it.

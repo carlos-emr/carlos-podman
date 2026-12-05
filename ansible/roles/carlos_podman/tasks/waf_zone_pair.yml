@@ -162,42 +162,50 @@
   loop_control:
     label: "{{ item.0.item }}"
 
-# The ownership sweep near the end of instance.yml walks waf/ without
-# following links and hands each entry whose owner is neither the service user
-# nor in the service user's subuid range to the service user AND the service
-# user's group. With no range known, it hands over every entry, unless some
-# entry has an owner other than root and the service user, and then none.
-# This finds, read-only and the same way, each entry it will hand over that is
-# not a link, by device and inode, so a mounted file is matched however its
-# path reaches it. Its selection must stay the sweep's own.
+# The sweep walks its roots without following symlinks. A mounted file can
+# still be reached by the sweep through another path, including a hard link.
+# Match by device and inode across the same roots. Skip the walks when there
+# are no restricted mounts or the subuid grant already protects their owners.
 - name: Find the WAF files the ownership sweep later in the play hands to the service user
   ansible.builtin.shell: |
-    d={{ (carlos_conf_dir ~ '/waf') | quote }}
-    suid={{ carlos_service_uid | string | quote }}
-    [ -e "$d" ] || exit 0
-    {% if _range | length == 2 %}
-    find "$d" ! -type l ! -uid "$suid" \
-        \( -uid -{{ _range[0] }} -o -uid +{{ _range[0] + _range[1] - 1 }} \) \
-        -printf '%D:%i\n'
-    {% else %}
-    if [ -z "$(find "$d" -mindepth 1 ! -uid 0 ! -uid "$suid" -print -quit 2>/dev/null)" ]; then
-        find "$d" ! -type l -printf '%D:%i\n'
-    fi
-    {% endif %}
+    {{ _carlos_sweep_read_range }}
+    rc=0
+    for mount_path in {{ _restricted_mounts | map('quote') | join(' ') }}; do
+        target=$(realpath -e -- "$mount_path") || continue
+        [ -n "$(find "$target" "${subuid_filter[@]}" -print)" ] || continue
+        for d in {{ _carlos_sweep_dirs | map('quote') | join(' ') }}; do
+            [ -e "$d" ] || continue
+            # With no grant, the sweep skips any root containing a third UID.
+            if [ -z "${subuid_filter[*]}" ] &&
+               [ -n "$(find "$d" -mindepth 1 ! -uid 0 ! -uid "$suid" -print -quit 2>/dev/null)" ]; then
+                continue
+            fi
+            match=$(find "$d" -type f -samefile "$target" -printf '%D:%i\n' -quit) || rc=$?
+            if [ -n "$match" ]; then
+                printf '%s\n' "$match"
+                break
+            fi
+        done
+    done
+    exit "$rc"
   args:
     executable: /bin/bash
   vars:
-    _range: "{{ carlos_service_subuid_range | default([]) | map('int') | list }}"
+    _restricted_mounts: >-
+      {{ _carlos_waf_mount_stat.results | selectattr('stat.exists')
+         | rejectattr('stat.roth') | map(attribute='stat.path') | list }}
   register: _carlos_waf_swept
   changed_when: false
   # find exits 1 when an entry vanishes during the walk; what it listed stands.
   failed_when: _carlos_waf_swept.rc > 1
   check_mode: false
+  when: _restricted_mounts | length > 0
 
 - name: Refuse a mounted WAF file that the WAF's unprivileged user cannot read
   vars:
     # The file as the sweep's listing above names it.
     _key: "{{ item.stat.dev ~ ':' ~ item.stat.inode }}"
+    _swept: "{{ _key in (_carlos_waf_swept.stdout_lines | default([])) }}"
     _owner: "{{ item.stat.pw_name | default(item.stat.uid) }}"
     _group: "{{ item.stat.gr_name | default(item.stat.gid) }}"
     # One string literal per line: a folded scalar keeps the line breaks
@@ -207,7 +215,7 @@
           ~ "and the ownership sweep later in this play hands it to the service user "
           ~ "and the service user's group (its owner is " ~ _owner ~ " and its group "
           ~ _group ~ " until then)")
-         if _key in _carlos_waf_swept.stdout_lines
+         if _swept
          else ("neither its owner (" ~ _owner ~ ") nor its group (" ~ _group
                ~ ") is that user's own") }}
   ansible.builtin.assert:
@@ -215,7 +223,7 @@
     # permission granted to others is left to the WAF.
     that: >-
       item.stat.roth
-      or (_key not in _carlos_waf_swept.stdout_lines
+      or (not _swept
           and (item.stat.uid not in [0, carlos_service_uid | int]
                or item.stat.gid not in [0, carlos_service_gid | int]))
     quiet: true
@@ -243,8 +251,7 @@
       {{ item.stat.mode }}, so others may not read it, and its owner
       ({{ item.stat.pw_name | default(item.stat.uid) }}) or group
       ({{ item.stat.gr_name | default(item.stat.gid) }}) belongs to neither
-      root nor the service user, and the ownership sweep later in this play
-      leaves them as they are. The WAF runs as the image's unprivileged nginx
+      root nor the service user. The WAF runs as the image's unprivileged nginx
       user in the pod's user namespace, and can read the file only if that
       owner or group is its own there, which this play cannot check. If it is
       not, the WAF fails at its next start and takes the HTTPS front door

@@ -25,3 +25,41 @@ carlos_cred_restic: "{{ carlos_instance }}-restic"
 carlos_cred_backup_db: "{{ carlos_instance }}-backup-db"
 carlos_cred_db_fragment: "{{ carlos_instance }}-db-fragment"
 carlos_cred_drugref_fragment: "{{ carlos_instance }}-drugref-db-fragment"
+
+# The read-only WAF preflight and the ownership sweep walk the same roots.
+_carlos_sweep_dirs:
+  - "{{ carlos_conf_dir }}/tomcat"
+  - "{{ carlos_conf_dir }}/carlos"
+  - "{{ carlos_conf_dir }}/drugref"
+  - "{{ carlos_conf_dir }}/mariadb"
+  - "{{ carlos_conf_dir }}/vector"
+  - "{{ carlos_conf_dir }}/caddy"
+  - "{{ carlos_conf_dir }}/vmagent"
+  - "{{ carlos_conf_dir }}/vmalert"
+  - "{{ carlos_conf_dir }}/metrics"
+  - "{{ carlos_conf_dir }}/waf"
+  - "{{ carlos_conf_dir }}/restic"
+  - "{{ carlos_data_dir }}/mariadb-mnt"
+  - "{{ carlos_data_dir }}/mariadb-binlog"
+  - "{{ carlos_data_dir }}/CarlosDocument"
+  - "{{ carlos_emr_home }}/logs/carlos"
+  - "{{ carlos_emr_home }}/logs/victoria-logs-data"
+  - "{{ carlos_emr_home }}/logs/vector-collector-data"
+  - "{{ carlos_emr_home }}/metrics/victoria-metrics-data"
+  - "{{ carlos_emr_home }}/metrics/vmagent-buffer"
+  - "{{ carlos_emr_home }}/backup/restic-repo"
+  - "{{ carlos_emr_home }}/backup/restic-cache"
+  - "{{ carlos_emr_home }}/backup/mariadb-hot"
+  - "{{ carlos_db_socket_dir }}"
+
+# Use the first grant matching the name or numeric UID, including zero-padded
+# UIDs. Keep the UID predicate shared so the WAF preflight predicts the sweep.
+_carlos_sweep_subuid_file: /etc/subuid
+_carlos_sweep_read_range: |
+  suid={{ carlos_service_uid | string | quote }}
+  read -r sub_start sub_count < <(awk -F: -v u={{ carlos_service_user | quote }} -v uid="$suid" \
+      '$1 == u || $1 == uid { print $2, $3; exit }' {{ _carlos_sweep_subuid_file | quote }} 2>/dev/null) || true
+  subuid_filter=()
+  if [ -n "${sub_start:-}" ] && [ -n "${sub_count:-}" ]; then
+      subuid_filter=( ! -uid "$suid" \( -uid -"$sub_start" -o -uid +"$((sub_start + sub_count - 1))" \) )
+  fi

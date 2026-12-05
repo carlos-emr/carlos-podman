@@ -2633,11 +2633,12 @@ Behavior changes an existing install should review before/after pulling:
     leaves them. It refuses a mounted WAF file that others may not read when
     root or the service user owns it and its group is root's or the service
     user's own, or when the sweep will hand it to the service user and the
-    service user's group, as it does each file whose owner is neither the
-    service user nor in its subuid range. If an owner or group the sweep
-    leaves belongs to anyone else, the play only warns: that may have been
-    mapped to the WAF's user on purpose, which the play cannot check. It reads
-    mode bits and ownership, not ACLs, so give these files mode 0644 even
+    service user's group. The check uses the sweep's first matching subuid
+    grant and accounts for mounted files the sweep reaches in any of its
+    directories, including a WAF symlink's target under `conf/tomcat/`.
+    If an owner or group the sweep leaves belongs to anyone else, the play
+    only warns because an operator may have mapped it to the WAF's user.
+    The check uses mode bits and ownership, so give these files mode 0644 even
     where an ACL lets the WAF's user read them. When it refuses, the play
     stops and names the zones or the file, or quotes nginx's error. By then it
     has set up the host, installed `carlos-ctl` and made the instance's
