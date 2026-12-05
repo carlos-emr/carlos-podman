@@ -2403,7 +2403,11 @@ renamed from `master` to `main` in December 2026, and the
 default are unaffected: a pin records its commit, and `auto` deploys
 DrugRef's releases. A host that names the branch itself
 (`carlos_drugref_ref: master`, `carlos_drugref_source_branch: master`, or
-`carlos-ctl source set --drugref master`) should name `main` instead.
+`carlos-ctl source set --drugref master`) should name `main` instead. Where
+instances share a machine and service user, change every sibling's host_vars
+together: the provisioning assert requires same-engine siblings to agree on
+`carlos_drugref_source_branch`, so one sibling left on `master` beside one
+that takes the new default refuses the play for both, whatever their pins.
 
 ### Prebuilt images (`<APP>_ARTIFACT=image`)
 
