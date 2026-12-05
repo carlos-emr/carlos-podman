@@ -2387,7 +2387,9 @@ build — `source update` re-resolves it.
 **Upgrade note (default flip):** installs provisioned before the
 release-first `carlos_ref`/`carlos_drugref_ref` default rendered
 `CARLOS_REF=develop` and `DRUGREF_REF=master`, and any explicit
-value keeps exactly that behavior. But a host_vars file that never set
+value keeps exactly that behavior, except that DrugRef's `master` no longer
+exists: name `main` instead (see the branch-rename note below). But a
+host_vars file that never set
 `carlos_ref`/`carlos_drugref_ref` flips to `auto` (release-first) at its
 next playbook run + build — set `carlos_ref: develop` /
 `carlos_drugref_ref: main` to keep tracking the branches instead.

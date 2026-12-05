@@ -491,27 +491,32 @@ class TestDrugRefSelection:
         _gh_dr(r, [_dr_rel("v2.0.0", war_name="drugref2-v2.0.0.war")])
         assert resolve_policy(r, DRUGREF).war_url.endswith("drugref2-v2.0.0.war")
 
-    def test_a_contract_release_wins_over_the_older_prerelease(self, mk_runner) -> None:
-        # From 1.0.0 DrugRef tags MAJOR.MINOR.PATCH with no `v`, publishes
-        # drugref2-<tag>.war, and v1.0.0rc2 is a prerelease: auto deploys
-        # 1.0.0's WAR.
+    def test_a_contract_release_wins_over_older_and_newer_prereleases(self, mk_runner) -> None:
+        # From 1.0.0 DrugRef tags MAJOR.MINOR.PATCH with no `v` and publishes
+        # drugref2-<tag>.war; its prereleases are MAJOR.MINOR.PATCH-<suffix>,
+        # and v1.0.0rc2 is one too. auto deploys 1.0.0's WAR whether a
+        # prerelease is older or newer, and wherever the list puts it.
         r = mk_runner()
-        _gh_dr(r, [_dr_rel("1.0.0", published="2026-12-06T00:00:00Z",
-                           war_name="drugref2-1.0.0.war"),
-                   _dr_rel("v1.0.0rc2", pre=True)])
+        _gh_dr(r, [_dr_rel("1.1.0-rc.1", pre=True, published="2026-12-20T00:00:00Z",
+                           war_name="drugref2-1.1.0-rc.1.war"),
+                   _dr_rel("v1.0.0rc2", pre=True),
+                   _dr_rel("1.0.0", published="2026-12-06T00:00:00Z",
+                           war_name="drugref2-1.0.0.war")])
         pin = resolve_policy(r, DRUGREF)
         assert (pin.kind, pin.tag, pin.artifact) == ("release", "1.0.0", "war")
         assert pin.war_url.endswith("/releases/download/1.0.0/drugref2-1.0.0.war")
 
     def test_branch_fallback_uses_drugref_source_branch(self, mk_runner) -> None:
         # drugref2026's default branch is main, independently configurable.
-        r = mk_runner()
-        _gh_dr(r, [])
-        pin = resolve_policy(r, DRUGREF)
-        assert (pin.kind, pin.branch) == ("branch", "main")
-        r2 = mk_runner("DRUGREF_SOURCE_BRANCH=next\n")
-        _gh_dr(r2, [])
-        assert resolve_policy(r2, DRUGREF).branch == "next"
+        # Each branch's head is scripted apart from the catch-all commit, so
+        # the pin proves which branch the resolver actually asked for.
+        for env, branch in (("", "main"), ("DRUGREF_SOURCE_BRANCH=next\n", "next")):
+            r = mk_runner(env)
+            r.script(f"api.github.com/repos/carlos-emr/drugref2026/commits/{branch}",
+                     out=json.dumps({"sha": "d" * 40}))
+            _gh_dr(r, [])
+            pin = resolve_policy(r, DRUGREF)
+            assert (pin.kind, pin.branch, pin.ref) == ("branch", branch, "d" * 40)
 
     def test_pins_are_isolated_per_app(self, mk_runner) -> None:
         r = mk_runner()
@@ -564,11 +569,15 @@ class TestDrugRefSelection:
     def test_set_drugref_branch_pins_its_head(self, mk_runner) -> None:
         # `source set --drugref main` = "track main, sticky at today's
         # HEAD" — the manual-but-pinned middle ground the user asked for.
+        # main's head is scripted apart from the catch-all commit, so the pin
+        # proves it holds main's head and not another ref's.
         r = mk_runner()
+        r.script("api.github.com/repos/carlos-emr/drugref2026/commits/main",
+                 out=json.dumps({"sha": "d" * 40}))
         _gh_dr(r, [_dr_rel("v1.0.0rc2")])
         assert cmd_source(r, ["set", "--drugref", "main"]) == 0
         pin = read_pin(r, DRUGREF)
-        assert (pin.kind, pin.branch, pin.ref) == ("branch", "main", "a" * 40)
+        assert (pin.kind, pin.branch, pin.ref) == ("branch", "main", "d" * 40)
 
     def test_update_refreshes_both_apps(self, mk_runner) -> None:
         r = mk_runner()
