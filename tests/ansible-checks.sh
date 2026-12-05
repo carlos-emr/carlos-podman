@@ -1589,16 +1589,105 @@ fi
 #     user may be the WAF's nginx itself in the pod's user namespace (mapped
 #     there on purpose), which the play cannot check. Here the service user is
 #     someone else, and as root the harness also hands the file to a third uid.
+#     That owner lies in the service user's subuid range, so the ownership
+#     sweep later in the play keeps it.
+zp_owner="$(id -u)"
+[[ "$zp_owner" == 0 ]] && zp_owner=4242
 zp_dir="$(zonepair_seed zonepair-mapped)"
 install -m 0640 "$shipped_limits" "$zp_dir/nginx-limits.conf"
 if [[ "$(id -u)" == 0 ]]; then
     chown 4242:4242 "$zp_dir/nginx-limits.conf"
 fi
 if ! zonepair_run "$WORK/zonepair-mapped" "$WORK/zonepair-mapped.log" \
-        -e carlos_service_uid=4243 -e carlos_service_gid=4243 || \
+        -e carlos_service_uid=4243 -e carlos_service_gid=4243 \
+        -e "{\"carlos_service_subuid_range\": [$zp_owner, 1]}" || \
    ! grep -qF "WARNING: $zp_dir/nginx-limits.conf has mode 0640" "$WORK/zonepair-mapped.log"; then
     echo "FAIL: a mounted WAF file whose owner may be the WAF's nginx was not passed with a WARNING:"
     tail -20 "$WORK/zonepair-mapped.log"
+    fail=1
+fi
+# 2o. Refused: the ownership sweep later in the play hands each entry under
+#     waf/ whose owner is neither the service user nor in its subuid range to
+#     the service user AND its group, so an owner or group that may have let
+#     the WAF read the file is gone by the WAF's next start. Here the owner is
+#     outside the range, for a file at the mounted path and for one that a
+#     link there reaches inside waf/. Both are named, and neither is changed.
+zp_dir="$(zonepair_seed zonepair-swept)"
+install -m 0640 "$shipped_limits" "$zp_dir/nginx-limits.conf"
+mkdir "$zp_dir/site"
+install -m 0640 "$ROOT/conf/waf/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf" "$zp_dir/site/response.conf"
+ln -s site/response.conf "$zp_dir/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf"
+if [[ "$(id -u)" == 0 ]]; then
+    chown 4242:4242 "$zp_dir/nginx-limits.conf" "$zp_dir/site/response.conf"
+fi
+# The owner and group the message names until the sweep: as stat reports
+# them, the account's name, else the bare id (getent exits 2 for an id that
+# has no entry, such as 4242 on most hosts).
+zp_uid="$(stat -c %u "$zp_dir/nginx-limits.conf")"
+zp_gid="$(stat -c %g "$zp_dir/nginx-limits.conf")"
+zp_uname="$(getent passwd "$zp_uid" | cut -d: -f1 || true)"
+zp_gname="$(getent group "$zp_gid" | cut -d: -f1 || true)"
+if zonepair_run "$WORK/zonepair-swept" "$WORK/zonepair-swept.log" \
+        -e carlos_service_uid=4243 -e carlos_service_gid=4243 \
+        -e "{\"carlos_service_subuid_range\": [$((zp_owner + 1)), 1]}" || \
+   ! grep -qF "$zp_dir/nginx-limits.conf has mode 0640" "$WORK/zonepair-swept.log" || \
+   ! grep -qF "$zp_dir/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf has mode 0640" \
+       "$WORK/zonepair-swept.log" || \
+   ! grep -qF "the ownership sweep later in this play hands it to the service user" \
+       "$WORK/zonepair-swept.log" || \
+   ! grep -qF "(its owner is ${zp_uname:-$zp_uid} and its group ${zp_gname:-$zp_gid} until then)" \
+       "$WORK/zonepair-swept.log" || \
+   ! grep -qF "chmod 0644 $zp_dir/nginx-limits.conf" "$WORK/zonepair-swept.log"; then
+    echo "FAIL: mounted WAF files the ownership sweep will hand to the service user were NOT refused, each named:"
+    tail -20 "$WORK/zonepair-swept.log"
+    fail=1
+elif [[ "$(stat -c %a "$zp_dir/nginx-limits.conf")" != 640 ]] || \
+     [[ "$(stat -c %u "$zp_dir/site/response.conf")" != "$zp_owner" ]]; then
+    echo "FAIL: the WAF readability check changed a mounted WAF file"
+    fail=1
+fi
+# 2p. Warned, not refused: the sweep walks waf/ without following links, so a
+#     file that a link there reaches outside waf/ keeps its owner, who may be
+#     the WAF's nginx (as in 2n).
+zp_dir="$(zonepair_seed zonepair-linked-out)"
+mkdir "$WORK/zonepair-linked-out/elsewhere"
+install -m 0640 "$shipped_limits" "$WORK/zonepair-linked-out/elsewhere/nginx-limits.conf"
+ln -s "$WORK/zonepair-linked-out/elsewhere/nginx-limits.conf" "$zp_dir/nginx-limits.conf"
+if [[ "$(id -u)" == 0 ]]; then
+    chown 4242:4242 "$WORK/zonepair-linked-out/elsewhere/nginx-limits.conf"
+fi
+if ! zonepair_run "$WORK/zonepair-linked-out" "$WORK/zonepair-linked-out.log" \
+        -e carlos_service_uid=4243 -e carlos_service_gid=4243 \
+        -e "{\"carlos_service_subuid_range\": [$((zp_owner + 1)), 1]}" || \
+   ! grep -qF "WARNING: $zp_dir/nginx-limits.conf has mode 0640" "$WORK/zonepair-linked-out.log"; then
+    echo "FAIL: a mounted WAF file a link reaches outside waf/, which the sweep keeps, was not passed with a WARNING:"
+    tail -20 "$WORK/zonepair-linked-out.log"
+    fail=1
+fi
+# 2q. Refused: a link to nothing at an exclusion file's path. The install step
+#     keeps what is there, and the WAF pod could not mount it.
+zp_dir="$(zonepair_seed zonepair-dangling)"
+ln -s "$WORK/zonepair-dangling/gone/REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf" \
+    "$zp_dir/REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf"
+if zonepair_run "$WORK/zonepair-dangling" "$WORK/zonepair-dangling.log" || \
+   ! grep -qF "$zp_dir/REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf is there, but the WAF could not read it as a file: it is a symbolic link to $WORK/zonepair-dangling/gone/REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf, and nothing is there" \
+       "$WORK/zonepair-dangling.log"; then
+    echo "FAIL: a link to nothing at an exclusion file's path was NOT refused, named:"
+    tail -20 "$WORK/zonepair-dangling.log"
+    fail=1
+elif [[ ! -L "$zp_dir/REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf" ]]; then
+    echo "FAIL: the WAF readability check changed a mounted WAF path"
+    fail=1
+fi
+# 2r. Refused: a directory at an exclusion file's path, even one others may
+#     read: nginx cannot read a directory as a rules file.
+zp_dir="$(zonepair_seed zonepair-directory)"
+mkdir -m 0755 "$zp_dir/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf"
+if zonepair_run "$WORK/zonepair-directory" "$WORK/zonepair-directory.log" || \
+   ! grep -qF "$zp_dir/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf is there, but the WAF could not read it as a file: it is a directory" \
+       "$WORK/zonepair-directory.log"; then
+    echo "FAIL: a directory at an exclusion file's path was NOT refused, named:"
+    tail -20 "$WORK/zonepair-directory.log"
     fail=1
 fi
 # 3. Accepted: a fresh host (nothing installed: the shipped pair), an operator

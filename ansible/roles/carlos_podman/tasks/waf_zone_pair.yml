@@ -41,17 +41,24 @@
 # zones. A file whose text nginx would refuse stops the play with nginx's error.
 #
 # The play reads these files as root, so its own read proves only that each is
-# a file. The WAF runs as the image's unprivileged nginx user in the pod's
-# rootless user namespace, where neither root nor the service user (the owners
-# the install step and the ownership sweep give these files) is its own: it
-# reads a file they own through the permission granted to others alone. So a
-# mounted WAF file owned by root or the service user, in root's group or the
-# service user's primary group, that others may not read stops the play: the
-# WAF could not read it (nginx -t: "open() ... failed (13: Permission
-# denied)"). The play installs each one 0644, but a copy made under a
-# restrictive umask is 0640 or 0600. A file whose owner or group is anyone
-# else may have been mapped to the WAF's user on purpose, which the play cannot
-# check without the image's uid, so it is only warned about.
+# a file. The WAF pod mounts five WAF files, and each must be a regular file or
+# a link to one: a link to nothing (which the install step keeps) or a
+# directory stops the play, as the WAF could not open it. The WAF runs as the
+# image's unprivileged nginx user in the pod's rootless user namespace, where
+# neither root nor the service user (the owners the install step and the
+# ownership sweep give these files) is its own: it reads a file they own
+# through the permission granted to others alone. So a mounted WAF file owned
+# by root or the service user, in root's group or the service user's primary
+# group, that others may not read stops the play: the WAF could not read it
+# (nginx -t: "open() ... failed (13: Permission denied)"). So does one that the
+# ownership sweep later in the play will hand to the service user and the
+# service user's group (the sweep takes each file whose owner is neither the
+# service user nor in its subuid range), whoever owns it now. The play
+# installs each one 0644, but a copy made under a restrictive umask is 0640 or
+# 0600. A file whose owner or group is anyone else, and that the sweep leaves
+# alone, may have been mapped to the WAF's user on purpose, which the play
+# cannot check without the image's uid, so it is only warned about. The check
+# reads mode bits and ownership, not ACLs.
 ---
 - name: Find the installed WAF server template and zone files (if any)
   ansible.builtin.stat:
@@ -97,38 +104,126 @@
   loop_control:
     label: "{{ item.item.item }}"
 
-- name: Find the WAF files the WAF pod mounts, as the WAF would read them
+- name: Find the WAF files the WAF pod mounts, as the install step finds them
   ansible.builtin.stat:
     path: "{{ carlos_conf_dir }}/{{ item }}"
-    # The pod's bind mount reaches the file a link names, so that file's
-    # permissions are the ones the WAF meets.
-    follow: true
+    # The install step's does-it-exist check does not follow links either: a
+    # link to nothing is there to it, and it keeps the link.
+    follow: false
     get_checksum: false
     get_mime: false
     get_attributes: false
-  loop:
+  loop: &carlos_waf_mounted
     - waf/default.conf.template
     - waf/nginx-limits.conf
     - waf/nginx-headers.conf
     - waf/REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf
     - waf/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf
+  register: _carlos_waf_mount_lstat
+  check_mode: false
+
+- name: Find the WAF files the WAF pod mounts, as the WAF would read them
+  ansible.builtin.stat:
+    path: "{{ carlos_conf_dir }}/{{ item }}"
+    # The pod's bind mount reaches the file a link names, so that file's
+    # type and permissions are the ones the WAF meets.
+    follow: true
+    get_checksum: false
+    get_mime: false
+    get_attributes: false
+  loop: *carlos_waf_mounted
   register: _carlos_waf_mount_stat
   check_mode: false
 
-- name: Refuse a mounted WAF file that the WAF's unprivileged user cannot read
+- name: Refuse a mounted WAF path that is there but is not a regular file
+  vars:
+    _link: "{{ item.0.stat.islnk | default(false) | bool }}"
+    _what: >-
+      {{ ('a symbolic link to ' ~ item.0.stat.lnk_target ~ ', and nothing is there')
+         if not item.1.stat.exists
+         else (('a symbolic link to a directory' if _link | bool else 'a directory')
+               if item.1.stat.isdir
+               else ('a symbolic link to something other than a regular file'
+                     if _link | bool else 'not a regular file')) }}
   ansible.builtin.assert:
+    that: item.1.stat.exists and item.1.stat.isreg
+    quiet: true
+    fail_msg: >-
+      {{ carlos_conf_dir }}/{{ item.0.item }} is there, but the WAF could not
+      read it as a file: it is {{ _what }}. The WAF pod mounts that path and
+      the install step keeps what is there, so the WAF would fail at its next
+      start and take the HTTPS front door down. The play stops here, before it
+      moves any data, installs any WAF file or re-renders a pod. Put a regular
+      file of mode 0644 there, such as a copy of conf/{{ item.0.item }} from
+      the repo, then re-run the play.
+  # Nothing there at all is the fresh-host case: the install step writes it.
+  when: item.0.stat.exists
+  loop: "{{ _carlos_waf_mount_lstat.results | zip(_carlos_waf_mount_stat.results) | list }}"
+  loop_control:
+    label: "{{ item.0.item }}"
+
+# The ownership sweep near the end of instance.yml walks waf/ without
+# following links and hands each entry whose owner is neither the service user
+# nor in the service user's subuid range to the service user AND the service
+# user's group. With no range known, it hands over every entry, unless some
+# entry has an owner other than root and the service user, and then none.
+# This finds, read-only and the same way, each entry it will hand over that is
+# not a link, by device and inode, so a mounted file is matched however its
+# path reaches it. Its selection must stay the sweep's own.
+- name: Find the WAF files the ownership sweep later in the play hands to the service user
+  ansible.builtin.shell: |
+    d={{ (carlos_conf_dir ~ '/waf') | quote }}
+    suid={{ carlos_service_uid | string | quote }}
+    [ -e "$d" ] || exit 0
+    {% if _range | length == 2 %}
+    find "$d" ! -type l ! -uid "$suid" \
+        \( -uid -{{ _range[0] }} -o -uid +{{ _range[0] + _range[1] - 1 }} \) \
+        -printf '%D:%i\n'
+    {% else %}
+    if [ -z "$(find "$d" -mindepth 1 ! -uid 0 ! -uid "$suid" -print -quit 2>/dev/null)" ]; then
+        find "$d" ! -type l -printf '%D:%i\n'
+    fi
+    {% endif %}
+  args:
+    executable: /bin/bash
+  vars:
+    _range: "{{ carlos_service_subuid_range | default([]) | map('int') | list }}"
+  register: _carlos_waf_swept
+  changed_when: false
+  # find exits 1 when an entry vanishes during the walk; what it listed stands.
+  failed_when: _carlos_waf_swept.rc > 1
+  check_mode: false
+
+- name: Refuse a mounted WAF file that the WAF's unprivileged user cannot read
+  vars:
+    # The file as the sweep's listing above names it.
+    _key: "{{ item.stat.dev ~ ':' ~ item.stat.inode }}"
+    _owner: "{{ item.stat.pw_name | default(item.stat.uid) }}"
+    _group: "{{ item.stat.gr_name | default(item.stat.gid) }}"
+    # One string literal per line: a folded scalar keeps the line breaks
+    # around its more-indented lines.
+    _whose: >-
+      {{ ("neither the service user nor the service user's group is that user's own, "
+          ~ "and the ownership sweep later in this play hands it to the service user "
+          ~ "and the service user's group (its owner is " ~ _owner ~ " and its group "
+          ~ _group ~ " until then)")
+         if _key in _carlos_waf_swept.stdout_lines
+         else ("neither its owner (" ~ _owner ~ ") nor its group (" ~ _group
+               ~ ") is that user's own") }}
+  ansible.builtin.assert:
+    # The sweep's owner and group are the service user's: after it, only the
+    # permission granted to others is left to the WAF.
     that: >-
       item.stat.roth
-      or item.stat.uid not in [0, carlos_service_uid | int]
-      or item.stat.gid not in [0, carlos_service_gid | int]
+      or (_key not in _carlos_waf_swept.stdout_lines
+          and (item.stat.uid not in [0, carlos_service_uid | int]
+               or item.stat.gid not in [0, carlos_service_gid | int]))
     quiet: true
     fail_msg: >-
       {{ carlos_conf_dir }}/{{ item.item }} has mode {{ item.stat.mode }}, so
       others may not read it. The WAF pod mounts it, and the WAF runs as the
       image's unprivileged nginx user in the pod's user namespace, where
-      neither its owner ({{ item.stat.pw_name | default(item.stat.uid) }}) nor
-      its group ({{ item.stat.gr_name | default(item.stat.gid) }}) is that
-      user's own: it could read the file only through the permission granted
+      {{ _whose }}: it could read the file only through the permission granted
       to others. The WAF would fail at its next start and take the HTTPS front
       door down, so the play stops here, before it moves any data, installs
       any WAF file or re-renders a pod. Give the file the mode the play
@@ -148,12 +243,13 @@
       {{ item.stat.mode }}, so others may not read it, and its owner
       ({{ item.stat.pw_name | default(item.stat.uid) }}) or group
       ({{ item.stat.gr_name | default(item.stat.gid) }}) belongs to neither
-      root nor the service user. The WAF runs as the image's unprivileged
-      nginx user in the pod's user namespace, and can read the file only if
-      that owner or group is its own there, which this play cannot check. If
-      it is not, the WAF fails at its next start and takes the HTTPS front
-      door down. Unless you mapped the file to the WAF's user on purpose, give
-      it the mode the play installs it with: chmod 0644
+      root nor the service user, and the ownership sweep later in this play
+      leaves them as they are. The WAF runs as the image's unprivileged nginx
+      user in the pod's user namespace, and can read the file only if that
+      owner or group is its own there, which this play cannot check. If it is
+      not, the WAF fails at its next start and takes the HTTPS front door
+      down. Unless you mapped the file to the WAF's user on purpose, give it
+      the mode the play installs it with: chmod 0644
       {{ carlos_conf_dir }}/{{ item.item }}.
   # The refusal above has stopped the play over any file it can judge.
   when: item.stat.exists and not item.stat.roth
