@@ -1308,6 +1308,10 @@ echo "==> WAF zone pair: each applied zone is declared exactly once, by its dire
 # seeded install trees (the full role cannot drive a pre-created conf tree in
 # check mode; see the posture block above). It must refuse the mismatch, name
 # the zone, and leave the operator's files alone.
+# The fixtures stand for files the play installs 0644, whatever the caller's
+# umask: the check also refuses a mounted WAF file the WAF's nginx cannot read.
+zp_umask="$(umask)"
+umask 022
 zonepair_play="$WORK/plays/zonepair.yml"
 cat > "$zonepair_play" <<'YML'
 - hosts: localhost
@@ -1322,9 +1326,16 @@ cat > "$zonepair_play" <<'YML'
         name: carlos_podman
         tasks_from: waf_zone_pair.yml
 YML
-zonepair_run() {  # zonepair_run <emr_home> <log>
+zonepair_run() {  # zonepair_run <emr_home> <log> [ansible-playbook args]
+    local home="$1" log="$2"
+    shift 2
+    # The service user is whoever runs this harness: it owns the fixtures, as
+    # the service user owns the installed files after a play.
     ANSIBLE_ROLES_PATH="$ROOT/ansible/roles" \
-        ansible-playbook -i localhost, -e "carlos_emr_home=$1" "$zonepair_play" > "$2" 2>&1
+        ansible-playbook -i localhost, -e "carlos_emr_home=$home" \
+        -e carlos_service_user=zonepair-service -e "_carlos_sweep_subuid_file=$WORK/zonepair-no-subuid" \
+        -e "carlos_service_uid=$(id -u)" -e "carlos_service_gid=$(id -g)" \
+        "$@" "$zonepair_play" > "$log" 2>&1
 }
 zonepair_seed() {  # zonepair_seed <name> — an empty install tree; echoes its waf dir
     mkdir -p "$WORK/$1/container/conf/waf"
@@ -1350,8 +1361,10 @@ elif ! grep -qF "nothing declares the zone(s) carlos_wsrevoke, which" "$WORK/zon
 # nginx-headers.conf still declares one of its zones (a restart between the two
 # edits would load a zone declared twice). The copy keeps the operator's own
 # declarations that the other two files still apply: without them the swap
-# leaves such a zone undeclared.
+# leaves such a zone undeclared. And it gets mode 0644 before the swap: a copy
+# made under a restrictive umask is one the WAF's nginx cannot read.
 elif ! grep -qF "waf/nginx-limits.conf.new" "$WORK/zonepair-stale.log" || \
+     ! grep -qF "chmod 0644 that copy" "$WORK/zonepair-stale.log" || \
      ! grep -qF "Do not delete the limits file first" "$WORK/zonepair-stale.log" || \
      ! grep -qF "that the shipped file lacks" "$WORK/zonepair-stale.log" || \
      grep -qF "copy the shipped file over yours" "$WORK/zonepair-stale.log" || \
@@ -1537,7 +1550,7 @@ if zonepair_run "$WORK/zonepair-template-twice" "$WORK/zonepair-template-twice.l
     tail -20 "$WORK/zonepair-template-twice.log"
     fail=1
 fi
-# 2l. Refused: a file nginx cannot read at all (here a quote left open) fails
+# 2l. Refused: a file nginx cannot parse (here a quote left open) fails
 #     the whole config, zones or not. The refusal names the file and gives
 #     nginx's own error.
 zp_dir="$(zonepair_seed zonepair-syntax)"
@@ -1545,10 +1558,169 @@ zp_dir="$(zonepair_seed zonepair-syntax)"
   echo 'add_header X-Site "unclosed;'
 } > "$zp_dir/nginx-headers.conf"
 if zonepair_run "$WORK/zonepair-syntax" "$WORK/zonepair-syntax.log" || \
-   ! grep -qF "nginx would not read waf/nginx-headers.conf: unexpected end of file, expecting" \
+   ! grep -qF "nginx would not parse waf/nginx-headers.conf: unexpected end of file, expecting" \
        "$WORK/zonepair-syntax.log"; then
-    echo "FAIL: an nginx-headers.conf that nginx cannot read was NOT refused"
+    echo "FAIL: an nginx-headers.conf that nginx cannot parse was NOT refused"
     tail -20 "$WORK/zonepair-syntax.log"
+    fail=1
+fi
+# 2m. Refused: the WAF's nginx runs as an unprivileged user in the pod's user
+#     namespace, where neither root nor the service user is its own, so it
+#     reads a mounted WAF file they own only through the permission granted to
+#     others. The play reads as root, so its own read proves nothing about the
+#     WAF's. Each such file is named, and left as it is.
+zp_dir="$(zonepair_seed zonepair-mode)"
+install -m 0640 "$shipped_limits" "$zp_dir/nginx-limits.conf"
+install -m 0600 "$ROOT/conf/waf/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf" \
+    "$zp_dir/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf"
+if zonepair_run "$WORK/zonepair-mode" "$WORK/zonepair-mode.log" || \
+   ! grep -qF "$zp_dir/nginx-limits.conf has mode 0640" "$WORK/zonepair-mode.log" || \
+   ! grep -qF "$zp_dir/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf has mode 0600" \
+       "$WORK/zonepair-mode.log" || \
+   ! grep -qF "give the new file mode 0644" "$WORK/zonepair-mode.log"; then
+    echo "FAIL: mounted WAF files the WAF's nginx cannot read were NOT refused, each named:"
+    tail -20 "$WORK/zonepair-mode.log"
+    fail=1
+elif [[ "$(stat -c %a "$zp_dir/nginx-limits.conf")" != 640 ]] || \
+     [[ "$(stat -c %a "$zp_dir/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf")" != 600 ]]; then
+    echo "FAIL: the WAF readability check changed a mounted WAF file's mode"
+    fail=1
+fi
+# 2n. Warned, not refused: an owner or group other than root and the service
+#     user may be the WAF's nginx itself in the pod's user namespace (mapped
+#     there on purpose), which the play cannot check. Here the service user is
+#     someone else, and as root the harness also hands the file to a third uid.
+#     That owner lies in the service user's subuid range, so the ownership
+#     sweep later in the play keeps it.
+zp_owner="$(id -u)"
+[[ "$zp_owner" == 0 ]] && zp_owner=4242
+zp_service_uid=$((zp_owner + 1))
+printf 'zonepair-service:%s:1\n' "$zp_owner" > "$WORK/zonepair-subuid-keeps"
+printf 'zonepair-service:%s:1\n' "$zp_service_uid" > "$WORK/zonepair-subuid-sweeps"
+zp_dir="$(zonepair_seed zonepair-mapped)"
+install -m 0640 "$shipped_limits" "$zp_dir/nginx-limits.conf"
+if [[ "$(id -u)" == 0 ]]; then
+    chown 4242:4242 "$zp_dir/nginx-limits.conf"
+fi
+if ! zonepair_run "$WORK/zonepair-mapped" "$WORK/zonepair-mapped.log" \
+        -e "carlos_service_uid=$zp_service_uid" -e "carlos_service_gid=$zp_service_uid" \
+        -e "_carlos_sweep_subuid_file=$WORK/zonepair-subuid-keeps" || \
+   ! grep -qF "WARNING: $zp_dir/nginx-limits.conf has mode 0640" "$WORK/zonepair-mapped.log"; then
+    echo "FAIL: a mounted WAF file whose owner may be the WAF's nginx was not passed with a WARNING:"
+    tail -20 "$WORK/zonepair-mapped.log"
+    fail=1
+fi
+# 2o. Refused: the ownership sweep later in the play hands each entry under
+#     waf/ whose owner is neither the service user nor in its subuid range to
+#     the service user AND its group, so an owner or group that may have let
+#     the WAF read the file is gone by the WAF's next start. Here the owner is
+#     outside the range, for a file at the mounted path and for one that a
+#     link there reaches inside waf/. A zero-padded UID identifies the first
+#     grant, before a grant by name that would preserve both files' ownership.
+printf '0%s:%s:1\nzonepair-service:%s:1\n' "$zp_service_uid" "$zp_service_uid" "$zp_owner" \
+    > "$WORK/zonepair-subuid-first-numeric"
+zp_dir="$(zonepair_seed zonepair-swept)"
+install -m 0640 "$shipped_limits" "$zp_dir/nginx-limits.conf"
+mkdir "$zp_dir/site"
+install -m 0640 "$ROOT/conf/waf/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf" "$zp_dir/site/response.conf"
+ln -s site/response.conf "$zp_dir/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf"
+if [[ "$(id -u)" == 0 ]]; then
+    chown 4242:4242 "$zp_dir/nginx-limits.conf" "$zp_dir/site/response.conf"
+fi
+# The owner and group the message names until the sweep: as stat reports
+# them, the account's name, else the bare id (getent exits 2 for an id that
+# has no entry, such as 4242 on most hosts).
+zp_uid="$(stat -c %u "$zp_dir/nginx-limits.conf")"
+zp_gid="$(stat -c %g "$zp_dir/nginx-limits.conf")"
+zp_uname="$(getent passwd "$zp_uid" | cut -d: -f1 || true)"
+zp_gname="$(getent group "$zp_gid" | cut -d: -f1 || true)"
+if zonepair_run "$WORK/zonepair-swept" "$WORK/zonepair-swept.log" \
+        -e "carlos_service_uid=$zp_service_uid" -e "carlos_service_gid=$zp_service_uid" \
+        -e "_carlos_sweep_subuid_file=$WORK/zonepair-subuid-first-numeric" || \
+   ! grep -qF "$zp_dir/nginx-limits.conf has mode 0640" "$WORK/zonepair-swept.log" || \
+   ! grep -qF "$zp_dir/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf has mode 0640" \
+       "$WORK/zonepair-swept.log" || \
+   ! grep -qF "the ownership sweep later in this play hands it to the service user" \
+       "$WORK/zonepair-swept.log" || \
+   ! grep -qF "(its owner is ${zp_uname:-$zp_uid} and its group ${zp_gname:-$zp_gid} until then)" \
+       "$WORK/zonepair-swept.log"; then
+    echo "FAIL: mounted WAF files the ownership sweep will hand to the service user were NOT refused, each named:"
+    tail -20 "$WORK/zonepair-swept.log"
+    fail=1
+elif [[ "$(stat -c %a "$zp_dir/nginx-limits.conf")" != 640 ]] || \
+     [[ "$(stat -c %u "$zp_dir/site/response.conf")" != "$zp_owner" ]]; then
+    echo "FAIL: the WAF readability check changed a mounted WAF file"
+    fail=1
+fi
+# 2p. Warned: the sweep cannot reach a file outside its roots through a
+#     symlink under waf/, so its owner can still be the WAF's nginx.
+zp_dir="$(zonepair_seed zonepair-linked-out)"
+mkdir "$WORK/zonepair-linked-out/elsewhere"
+install -m 0640 "$shipped_limits" "$WORK/zonepair-linked-out/elsewhere/nginx-limits.conf"
+ln -s "$WORK/zonepair-linked-out/elsewhere/nginx-limits.conf" "$zp_dir/nginx-limits.conf"
+if [[ "$(id -u)" == 0 ]]; then
+    chown 4242:4242 "$WORK/zonepair-linked-out/elsewhere/nginx-limits.conf"
+fi
+if ! zonepair_run "$WORK/zonepair-linked-out" "$WORK/zonepair-linked-out.log" \
+        -e "carlos_service_uid=$zp_service_uid" -e "carlos_service_gid=$zp_service_uid" \
+        -e "_carlos_sweep_subuid_file=$WORK/zonepair-subuid-sweeps" || \
+   ! grep -qF "WARNING: $zp_dir/nginx-limits.conf has mode 0640" "$WORK/zonepair-linked-out.log" || \
+   ! grep -qF "new file mode 0644 and use mv -T" "$WORK/zonepair-linked-out.log" || \
+   grep -qF "chmod 0644 $zp_dir/nginx-limits.conf" "$WORK/zonepair-linked-out.log"; then
+    echo "FAIL: a mounted WAF file a link reaches outside the sweep roots was not passed with a WARNING:"
+    tail -20 "$WORK/zonepair-linked-out.log"
+    fail=1
+fi
+# 2q. Refused: a link to nothing at an exclusion file's path. The install step
+#     keeps what is there, and the WAF pod could not mount it.
+zp_dir="$(zonepair_seed zonepair-dangling)"
+ln -s "$WORK/zonepair-dangling/gone/REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf" \
+    "$zp_dir/REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf"
+if zonepair_run "$WORK/zonepair-dangling" "$WORK/zonepair-dangling.log" || \
+   ! grep -qF "$zp_dir/REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf is there, but the WAF could not read it as a file: it is a symbolic link to $WORK/zonepair-dangling/gone/REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf, and nothing is there" \
+       "$WORK/zonepair-dangling.log"; then
+    echo "FAIL: a link to nothing at an exclusion file's path was NOT refused, named:"
+    tail -20 "$WORK/zonepair-dangling.log"
+    fail=1
+elif [[ ! -L "$zp_dir/REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf" ]]; then
+    echo "FAIL: the WAF readability check changed a mounted WAF path"
+    fail=1
+fi
+# 2r. Refused: a directory at an exclusion file's path, even one others may
+#     read: nginx cannot read a directory as a rules file.
+zp_dir="$(zonepair_seed zonepair-directory)"
+mkdir -m 0755 "$zp_dir/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf"
+if zonepair_run "$WORK/zonepair-directory" "$WORK/zonepair-directory.log" || \
+   ! grep -qF "$zp_dir/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf is there, but the WAF could not read it as a file: it is a directory" \
+       "$WORK/zonepair-directory.log"; then
+    echo "FAIL: a directory at an exclusion file's path was NOT refused, named:"
+    tail -20 "$WORK/zonepair-directory.log"
+    fail=1
+fi
+# 2s. Refused: a WAF symlink points to a restricted file in another sweep
+#     root. The sweep reaches the target through tomcat/, not through waf/.
+zp_dir="$(zonepair_seed zonepair-linked-swept)"
+zp_tomcat="$zp_dir/../tomcat"
+mkdir "$zp_tomcat"
+install -m 0640 "$shipped_limits" "$zp_tomcat/nginx-limits.conf"
+ln -s ../tomcat/nginx-limits.conf "$zp_dir/nginx-limits.conf"
+if [[ "$(id -u)" == 0 ]]; then
+    chown "$zp_owner:$zp_owner" "$zp_tomcat/nginx-limits.conf"
+fi
+if zonepair_run "$WORK/zonepair-linked-swept" "$WORK/zonepair-linked-swept.log" \
+        -e "carlos_service_uid=$zp_service_uid" -e "carlos_service_gid=$zp_service_uid" \
+        -e "_carlos_sweep_subuid_file=$WORK/zonepair-subuid-sweeps" || \
+   ! grep -qF "$zp_dir/nginx-limits.conf has mode 0640" "$WORK/zonepair-linked-swept.log" || \
+   ! grep -qF "the ownership sweep later in this play hands it to the service user" \
+       "$WORK/zonepair-linked-swept.log" || \
+   ! grep -qF "Use mv -T to move the new file over the mount path" "$WORK/zonepair-linked-swept.log" || \
+   grep -qF "chmod 0644 $zp_dir/nginx-limits.conf" "$WORK/zonepair-linked-swept.log"; then
+    echo "FAIL: a restricted WAF symlink target in another sweep root was not refused:"
+    tail -20 "$WORK/zonepair-linked-swept.log"
+    fail=1
+elif [[ "$(stat -c %a "$zp_tomcat/nginx-limits.conf")" != 640 ]] || \
+     [[ ! -L "$zp_dir/nginx-limits.conf" ]]; then
+    echo "FAIL: the WAF readability check changed the mounted link or its target"
     fail=1
 fi
 # 3. Accepted: a fresh host (nothing installed: the shipped pair), an operator
@@ -1622,8 +1794,13 @@ for home in zonepair-fresh zonepair-tuned zonepair-moved zonepair-reordered zone
         echo "FAIL: the zone-pair check refused a consistent pair ($home):"
         tail -20 "$WORK/$home.log"
         fail=1
+    elif grep -qF "which this play cannot check" "$WORK/$home.log"; then
+        echo "FAIL: the WAF readability check warned about a 0644 file ($home):"
+        tail -20 "$WORK/$home.log"
+        fail=1
     fi
 done
+umask "$zp_umask"
 
 echo "==> vmalert rules: aggregated ingestion alert + memory/load coverage"
 # LogIngestionStalled must aggregate: VictoriaLogs exports the counter per

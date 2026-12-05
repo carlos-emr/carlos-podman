@@ -2620,25 +2620,46 @@ Behavior changes an existing install should review before/after pulling:
     outside every block, and each zone that `limit_req` or `limit_conn`
     applies, such as `carlos_wsrevoke`, must be declared with the matching
     directive: `limit_req_zone` for a `limit_req` zone, `limit_conn_zone` for
-    a `limit_conn` one. Otherwise, or if nginx could not read one of the files
-    at all, nginx would refuse the whole config at the next WAF start. The
-    play then stops and names the zones or quotes nginx's error. By then it
+    a `limit_conn` one. Otherwise, or if nginx could not parse one of the
+    files, nginx would refuse the whole config at the next WAF start. The WAF
+    must also be able to read each WAF file it mounts, so each must be a
+    regular file or a link to one: the play refuses a directory there, and a
+    link to nothing, which the install step would keep. The WAF runs as the
+    image's unprivileged `nginx` user in the pod's user namespace, where
+    neither root nor the service user, who own these files, is its own, so it
+    reads them through the permission granted to others. The play reads them
+    as root, which proves nothing about that, so it checks their modes as
+    well, with the owner and group the ownership sweep later in the play
+    leaves them. It refuses a mounted WAF file that others may not read when
+    root or the service user owns it and its group is root's or the service
+    user's own, or when the sweep will hand it to the service user and the
+    service user's group. The check uses the sweep's first matching subuid
+    grant and accounts for mounted files the sweep reaches in any of its
+    directories, including a WAF symlink's target under `conf/tomcat/`.
+    If an owner or group the sweep leaves belongs to anyone else, the play
+    only warns because an operator may have mapped it to the WAF's user.
+    The check uses mode bits and ownership. A file can fail the check even
+    if an ACL lets the WAF's user read it. When it refuses, the play
+    stops and names the zones or the file, or quotes nginx's error. By then it
     has set up the host, installed `carlos-ctl` and made the instance's
-    directories, but it has moved no document data, installed no WAF file
-    and re-rendered no pod spec. Make each fix by writing the new file beside
-    the old one and moving it over the old one with `mv`, so a WAF restart
-    never reads a half-written file. Copy the missing lines from
-    `conf/waf/nginx-limits.conf` into yours. To take the shipped file whole,
-    copy it to `nginx-limits.conf.new` beside yours and edit the copy: add
+    directories, but it has moved no document data, installed no WAF file and
+    re-rendered no pod spec. Write a fresh WAF configuration file beside the
+    old one. Keep secrets out of the new file, give it mode 0644, and move it
+    over the mount path with `mv -T`. The rename preserves permissions on
+    any linked target and keeps the next WAF start from reading a
+    half-written file.
+    Copy the missing lines from `conf/waf/nginx-limits.conf` into yours. To
+    take the shipped file whole, copy it to a fresh `nginx-limits.conf.new` beside
+    yours, `chmod 0644` the copy (a copy takes your umask) and edit it: add
     each declaration from yours that the shipped file lacks, for a zone your
     template or `nginx-headers.conf` applies, then delete each zone your
-    template or `nginx-headers.conf` already declares. Then `mv` the copy
-    over yours. The swap neither drops a declaration the other two files
-    rely on nor adds a second one; a copy over the live file followed by an
-    edit of `nginx-headers.conf` can do both. Then play again. Replace the
-    file in place rather than deleting it first: the WAF pod mounts that
-    path, so a WAF restart before the play installs a replacement would fail
-    to start and leave HTTPS down.
+    template or `nginx-headers.conf` already declares. Then `mv -T` the copy over
+    yours. The swap neither drops a declaration the other two files rely on
+    nor adds a second one; a copy over the live file followed by an edit of
+    `nginx-headers.conf` can do both. Then play again. Replace the file in
+    place rather than deleting it first: the WAF pod mounts that path, so a
+    WAF restart before the play installs a replacement would fail to start and
+    leave HTTPS down.
   - **Five changes need merging by hand.** These files are operator-owned
     and not overwritten:
     - `rejectSuspiciousURIs` in `conf/tomcat/server.xml`;

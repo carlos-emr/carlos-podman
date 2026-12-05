@@ -295,6 +295,6 @@ def test_the_filter_merges_the_files_in_order_and_names_a_file_nginx_cannot_read
             "waf/nginx-headers.conf": 'add_header X "open;\n',
         }
     )
-    # A file nginx cannot read names no zones: what follows its error is unknown.
+    # A file nginx cannot parse names no zones: what follows its error is unknown.
     error = 'unexpected end of file, expecting ";" or "}" on line 2'
     assert zones == {**_zones(req_zone=["a"]), "errors": [f"waf/nginx-headers.conf: {error}"]}

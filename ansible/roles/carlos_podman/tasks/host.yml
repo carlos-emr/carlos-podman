@@ -274,13 +274,18 @@
   # fails loudly here if user creation somehow did not stick.
   failed_when: _service_user_getent is failed and not ansible_check_mode
 
-- name: Record carlos_service_uid
+- name: Record carlos_service_uid and carlos_service_gid
   ansible.builtin.set_fact:
     # The '0' fallback only ever applies in --check on a fresh host (see
     # above) — it keeps downstream templates renderable for the diff preview.
     carlos_service_uid: >-
       {{ ((getent_passwd | default({}))[carlos_service_user]
           | default(['x', '0']))[1] }}
+    # The primary group, which the rootless user namespace maps to container
+    # gid 0 (the WAF file check in waf_zone_pair.yml needs it).
+    carlos_service_gid: >-
+      {{ ((getent_passwd | default({}))[carlos_service_user]
+          | default(['x', '0', '0']))[2] }}
 
 - name: Wait for the lingering user manager's runtime dir
   # Lingering starts user@<uid>.service asynchronously; everything pod-facing

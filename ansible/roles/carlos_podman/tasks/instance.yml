@@ -1411,15 +1411,12 @@
   # by the warn task below instead of vanishing into a swallowed rc.
   ansible.builtin.shell: |
     set -euo pipefail
-    suid="{{ carlos_service_uid }}"
-    read -r sub_start sub_count < <(awk -F: -v u="{{ carlos_service_user }}" -v uid="$suid" \
-        '$1 == u || $1 == uid { print $2, $3; exit }' /etc/subuid 2>/dev/null) || true
+    {{ _carlos_sweep_read_range }}
     fail=""
-    for d in {{ _sweep_dirs | map('quote') | join(' ') }}; do
+    for d in {{ _carlos_sweep_dirs | map('quote') | join(' ') }}; do
         [ -e "$d" ] || continue
-        if [ -n "${sub_start:-}" ] && [ -n "${sub_count:-}" ]; then
-            find "$d" ! -uid "$suid" \
-                 \( -uid -"$sub_start" -o -uid +"$((sub_start + sub_count - 1))" \) \
+        if [ -n "${subuid_filter[*]}" ]; then
+            find "$d" "${subuid_filter[@]}" \
                  -exec chown -h "{{ carlos_service_user }}:{{ carlos_service_user }}" {} + \
                  || fail="$fail $d"
         elif [ -z "$(find "$d" -mindepth 1 ! -uid 0 ! -uid "$suid" -print -quit 2>/dev/null)" ]; then
@@ -1433,31 +1430,6 @@
   args:
     executable: /bin/bash
   register: _sweep
-  vars:
-    _sweep_dirs:
-      - "{{ carlos_conf_dir }}/tomcat"
-      - "{{ carlos_conf_dir }}/carlos"
-      - "{{ carlos_conf_dir }}/drugref"
-      - "{{ carlos_conf_dir }}/mariadb"
-      - "{{ carlos_conf_dir }}/vector"
-      - "{{ carlos_conf_dir }}/caddy"
-      - "{{ carlos_conf_dir }}/vmagent"
-      - "{{ carlos_conf_dir }}/vmalert"
-      - "{{ carlos_conf_dir }}/metrics"
-      - "{{ carlos_conf_dir }}/waf"
-      - "{{ carlos_conf_dir }}/restic"
-      - "{{ carlos_data_dir }}/mariadb-mnt"
-      - "{{ carlos_data_dir }}/mariadb-binlog"
-      - "{{ carlos_data_dir }}/CarlosDocument"
-      - "{{ carlos_emr_home }}/logs/carlos"
-      - "{{ carlos_emr_home }}/logs/victoria-logs-data"
-      - "{{ carlos_emr_home }}/logs/vector-collector-data"
-      - "{{ carlos_emr_home }}/metrics/victoria-metrics-data"
-      - "{{ carlos_emr_home }}/metrics/vmagent-buffer"
-      - "{{ carlos_emr_home }}/backup/restic-repo"
-      - "{{ carlos_emr_home }}/backup/restic-cache"
-      - "{{ carlos_emr_home }}/backup/mariadb-hot"
-      - "{{ carlos_db_socket_dir }}"
   changed_when: false
 
 - name: Warn when the ownership sweep could not hand over every path
