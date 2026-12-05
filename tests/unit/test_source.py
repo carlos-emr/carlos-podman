@@ -357,7 +357,7 @@ class TestCmdSource:
     def test_update_moves_the_pin_and_reports_the_change(self, mk_runner, capsys) -> None:
         # DRUGREF_REF manual here: `update` refreshes every auto-managed app,
         # so an unscripted DrugRef API would otherwise fail the carlos update.
-        r = mk_runner("DRUGREF_REF=master\n")
+        r = mk_runner("DRUGREF_REF=main\n")
         write_pin(r, CARLOS, SourcePin(ref="e" * 40, kind="release", tag="2026.07.0",
                                commit="e" * 40, artifact="source"), implicit=False)
         _gh(r, [_rel("2026.08.0", assets=_war_assets("2026.08.0"))])
@@ -465,8 +465,8 @@ def _gh_dr(r, releases, *, commit="a" * 40):
 
 class TestDrugRefSelection:
     """The same contract, DRUGREF_* keyed, with DrugRef's own repo, pin file,
-    and WAR naming (a fixed-name drugref2.war on current releases — e.g. the
-    live v1.0.0rc2)."""
+    and WAR naming (drugref2-<tag>.war from 1.0.0; v1.0.0rc2 shipped a
+    fixed-name drugref2.war)."""
 
     def test_policy_resolves_the_drugref_repo_not_carlos(self, mk_runner) -> None:
         r = mk_runner()
@@ -477,8 +477,8 @@ class TestDrugRefSelection:
                    for c in _api_calls(r) for a in c if "api.github.com" in a)
 
     def test_fixed_name_war_asset_is_detected(self, mk_runner) -> None:
-        # DrugRef releases upload the WAR under its build name (drugref2.war),
-        # not a tag-suffixed one.
+        # v1.0.0rc2 uploaded the WAR under its build name (drugref2.war), not
+        # a tag-suffixed one; that release must still deploy its WAR.
         r = mk_runner()
         _gh_dr(r, [_dr_rel("v1.0.0rc2")])
         pin = resolve_policy(r, DRUGREF)
@@ -491,12 +491,24 @@ class TestDrugRefSelection:
         _gh_dr(r, [_dr_rel("v2.0.0", war_name="drugref2-v2.0.0.war")])
         assert resolve_policy(r, DRUGREF).war_url.endswith("drugref2-v2.0.0.war")
 
+    def test_a_contract_release_wins_over_the_older_prerelease(self, mk_runner) -> None:
+        # From 1.0.0 DrugRef tags MAJOR.MINOR.PATCH with no `v`, publishes
+        # drugref2-<tag>.war, and v1.0.0rc2 is a prerelease: auto deploys
+        # 1.0.0's WAR.
+        r = mk_runner()
+        _gh_dr(r, [_dr_rel("1.0.0", published="2026-12-06T00:00:00Z",
+                           war_name="drugref2-1.0.0.war"),
+                   _dr_rel("v1.0.0rc2", pre=True)])
+        pin = resolve_policy(r, DRUGREF)
+        assert (pin.kind, pin.tag, pin.artifact) == ("release", "1.0.0", "war")
+        assert pin.war_url.endswith("/releases/download/1.0.0/drugref2-1.0.0.war")
+
     def test_branch_fallback_uses_drugref_source_branch(self, mk_runner) -> None:
-        # drugref2026's default branch is master, independently configurable.
+        # drugref2026's default branch is main, independently configurable.
         r = mk_runner()
         _gh_dr(r, [])
         pin = resolve_policy(r, DRUGREF)
-        assert (pin.kind, pin.branch) == ("branch", "master")
+        assert (pin.kind, pin.branch) == ("branch", "main")
         r2 = mk_runner("DRUGREF_SOURCE_BRANCH=next\n")
         _gh_dr(r2, [])
         assert resolve_policy(r2, DRUGREF).branch == "next"
@@ -513,22 +525,22 @@ class TestDrugRefSelection:
         assert source_mod.pin_path(r, CARLOS) != source_mod.pin_path(r, DRUGREF)
 
     def test_manual_drugref_branch_passes_through_offline(self, mk_runner) -> None:
-        # The explicit user requirement: configuring master/develop (or any
+        # The explicit user requirement: configuring main/develop (or any
         # branch) manually must keep working — historical semantics, no API.
-        r = mk_runner("DRUGREF_REF=master\n")
+        r = mk_runner("DRUGREF_REF=main\n")
         pin = resolve_for_build(r, DRUGREF)
-        assert (pin.kind, pin.ref, pin.artifact) == ("manual", "master", "source")
+        assert (pin.kind, pin.ref, pin.artifact) == ("manual", "main", "source")
         assert _api_calls(r) == []
         assert read_pin(r, DRUGREF) is None
 
     def test_manual_drugref_war_channel_uses_drugref_keys(self, mk_runner) -> None:
         r = mk_runner(
-            "DRUGREF_REF=master\nDRUGREF_ARTIFACT=war\n"
+            "DRUGREF_REF=main\nDRUGREF_ARTIFACT=war\n"
             f"DRUGREF_WAR_URL=https://example/drugref2.war\nDRUGREF_WAR_SHA256={'f' * 64}\n"
         )
         pin = resolve_for_build(r, DRUGREF)
         assert (pin.artifact, pin.war_url) == ("war", "https://example/drugref2.war")
-        r2 = mk_runner("DRUGREF_REF=master\nDRUGREF_ARTIFACT=war\n")
+        r2 = mk_runner("DRUGREF_REF=main\nDRUGREF_ARTIFACT=war\n")
         with pytest.raises(CtlError, match="DRUGREF_WAR_URL"):
             resolve_for_build(r2, DRUGREF)
 
@@ -550,13 +562,13 @@ class TestDrugRefSelection:
         assert read_pin(r, CARLOS) is None
 
     def test_set_drugref_branch_pins_its_head(self, mk_runner) -> None:
-        # `source set --drugref master` = "track master, sticky at today's
+        # `source set --drugref main` = "track main, sticky at today's
         # HEAD" — the manual-but-pinned middle ground the user asked for.
         r = mk_runner()
         _gh_dr(r, [_dr_rel("v1.0.0rc2")])
-        assert cmd_source(r, ["set", "--drugref", "master"]) == 0
+        assert cmd_source(r, ["set", "--drugref", "main"]) == 0
         pin = read_pin(r, DRUGREF)
-        assert (pin.kind, pin.branch, pin.ref) == ("branch", "master", "a" * 40)
+        assert (pin.kind, pin.branch, pin.ref) == ("branch", "main", "a" * 40)
 
     def test_update_refreshes_both_apps(self, mk_runner) -> None:
         r = mk_runner()
@@ -705,7 +717,7 @@ class TestShowReportsArtifactOverride:
 
 class TestUpdateAtomicityAndAllManual:
     def test_all_manual_update_says_nothing_to_update(self, mk_runner, capsys) -> None:
-        r = mk_runner("CARLOS_REF=develop\nDRUGREF_REF=master\n")
+        r = mk_runner("CARLOS_REF=develop\nDRUGREF_REF=main\n")
         assert cmd_source(r, ["update"]) == 0
         cap = capsys.readouterr()
         assert "nothing to update" in cap.out

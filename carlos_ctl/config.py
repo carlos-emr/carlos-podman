@@ -188,8 +188,8 @@ _DEFAULTS: Dict[str, str] = {
     "CARLOS_SOURCE_BRANCH": "main",
     "DRUGREF_REF": "auto",
     "DRUGREF_ARTIFACT": "auto",
-    # drugref2026's default branch is `master`.
-    "DRUGREF_SOURCE_BRANCH": "master",
+    # drugref2026's default branch (renamed from `master` in December 2026).
+    "DRUGREF_SOURCE_BRANCH": "main",
     "CARLOS_SRC_SHA256": "",
     "DRUGREF_SRC_SHA256": "",
     # Registry repositories for <APP>_ARTIFACT=image (repo only — no tag, no

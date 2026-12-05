@@ -309,7 +309,7 @@ it. Two alternatives (set `carlos_tls_mode` in host_vars):
 **5. Build the CARLOS and DrugRef images.** The role installed the build
 context to `$EMR_HOME/build/`. The first build resolves each app's newest
 GitHub release (newest non-prerelease by publish time > newest prerelease >
-its fallback-branch HEAD: `main` for CARLOS, `master` for DrugRef), prefers
+its fallback-branch HEAD, `main` for both apps), prefers
 the release's published WAR (sha256-verified — skips the long Maven
 compile), and pins the choices in `$EMR_HOME/build/` (`.source-pin`,
 `.source-pin.drugref`): later builds stay on those pins, offline, until
@@ -2326,8 +2326,8 @@ and its own pin file:
   first `carlos-ctl build` resolves each app's newest **GitHub release** —
   newest non-prerelease by publish time, else the newest prerelease, else
   the HEAD of the app's `*_source_branch` (`main` for `carlos-emr/carlos` —
-  its stable/release branch, which `develop` is promoted into — and `master`
-  for `carlos-emr/drugref2026`) — and
+  its stable/release branch, which `develop` is promoted into — and `main`
+  for `carlos-emr/drugref2026`, its default branch) — and
   **pins** the answers in `$EMR_HOME/build/.source-pin` (CARLOS) and
   `$EMR_HOME/build/.source-pin.drugref` (DrugRef). A pin records the release
   tag AND its commit SHA (tags are mutable; nothing downstream trusts one),
@@ -2335,13 +2335,14 @@ and its own pin file:
   the pin. Any other ref value (branch/tag/40-hex SHA) is a manual ref with
   the historical build-from-source semantics — no API lookup, no pin. An
   operator who wants to keep tracking a development branch does exactly
-  that: `carlos_ref: develop` and/or `carlos_drugref_ref: master` (or any
+  that: `carlos_ref: develop` and/or `carlos_drugref_ref: main` (or any
   other branch name).
 - **`carlos_artifact: auto` / `carlos_drugref_artifact: auto`** (the
   defaults). A pinned release that publishes a WAR deploys that WAR —
   sha256-verified in-image against the release's published digest, no Maven
   compile — else the build compiles that exact release's source. CARLOS
-  releases ship `carlos-<tag>.war`; DrugRef releases ship `drugref2.war`.
+  releases ship `carlos-<tag>.war`; DrugRef releases ship
+  `drugref2-<tag>.war` (`drugref2.war` before 1.0.0).
   `war` / `source` force one side per app; `image` (opt-in only — `auto`
   never selects it) pulls the release's prebuilt image by digest instead of
   building (see [Prebuilt images](#prebuilt-images-app_artifactimage)). The
@@ -2349,7 +2350,7 @@ and its own pin file:
   CARLOS login page shows the release's own buildVersion, not a local build
   stamp.)
 - **`carlos_source_branch: main` / `carlos_drugref_source_branch:
-  master`** — only used by each app's no-releases fallback.
+  main`** — only used by each app's no-releases fallback.
 - **`carlos_image_repo` / `carlos_drugref_image_repo`** — the registry
   repository `image` mode resolves digests from and pulls (defaults:
   `ghcr.io/carlos-emr/carlos-app` / `ghcr.io/carlos-emr/carlos-drugref`);
@@ -2364,8 +2365,8 @@ carlos-ctl source set 2026.08.0-alpha4                   # pin a CARLOS release 
 carlos-ctl source set 2026.08.0-alpha4 --artifact source # …but compile it
 carlos-ctl source set 2026.08.0-alpha4 --artifact image  # …or pull its prebuilt image
 carlos-ctl source set <40-hex-sha>                  # pin a CARLOS commit, offline
-carlos-ctl source set --drugref v1.0.0rc2           # pin a DrugRef release
-carlos-ctl source set --drugref master              # pin DrugRef master's CURRENT head
+carlos-ctl source set --drugref 1.0.0               # pin a DrugRef release
+carlos-ctl source set --drugref main                # pin DrugRef main's CURRENT head
 carlos-ctl source clear      # forget both pins; next build re-resolves
 ```
 
@@ -2389,10 +2390,18 @@ release-first `carlos_ref`/`carlos_drugref_ref` default rendered
 value keeps exactly that behavior. But a host_vars file that never set
 `carlos_ref`/`carlos_drugref_ref` flips to `auto` (release-first) at its
 next playbook run + build — set `carlos_ref: develop` /
-`carlos_drugref_ref: master` to keep tracking the branches instead.
+`carlos_drugref_ref: main` to keep tracking the branches instead.
 Multi-instance hosts sharing one service user share one image store: keep
 sibling pins aligned (run `source update` in lockstep), as the provisioning
 assert already requires for the vars.
+
+**Upgrade note (DrugRef branch rename):** drugref2026's default branch was
+renamed from `master` to `main` in December 2026, and the
+`carlos_drugref_source_branch` default follows it. Pins and the `auto`
+default are unaffected: a pin records its commit, and `auto` deploys
+DrugRef's releases. A host that names the branch itself
+(`carlos_drugref_ref: master`, `carlos_drugref_source_branch: master`, or
+`carlos-ctl source set --drugref master`) should name `main` instead.
 
 ### Prebuilt images (`<APP>_ARTIFACT=image`)
 

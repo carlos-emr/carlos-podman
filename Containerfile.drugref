@@ -11,15 +11,15 @@
 #   carlos-ctl build passes --no-cache by default)
 #   podman build --build-arg DRUGREF_REF=<branch-or-tag-or-SHA> ...
 #
-# REPRODUCIBILITY: `master` is a moving branch. For releases pin a COMMIT SHA
+# REPRODUCIBILITY: `main` is a moving branch. For releases pin a COMMIT SHA
 # (archive/<sha>.tar.gz works with --strip-components=1). `ADD <url>` caches on
 # the URL string, so a rebuild of the same branch ref can reuse a stale tarball
 # — `carlos-ctl build`/`rebuild` pass --no-cache by default (and warn on
 # non-SHA refs). Base images are pinned tag@digest (re-resolve with skopeo
 # when bumping the tag; digests resolved 2026-12, Tomcat 11.0.29).
-ARG DRUGREF_REF=master
+ARG DRUGREF_REF=main
 # WAR-artifact mode — same mechanism as the CARLOS Containerfile: when a
-# GitHub release publishes a prebuilt WAR (drugref2.war on current releases),
+# GitHub release publishes a prebuilt WAR (drugref2-<tag>.war from 1.0.0),
 # `carlos-ctl build` selects the `download` stage below instead of the Maven
 # compile by passing DRUGREF_WAR_STAGE=download plus the asset URL and its
 # MANDATORY sha256. The defaults keep the historical compile-from-source

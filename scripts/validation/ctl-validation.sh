@@ -92,7 +92,7 @@ assert_run "set <tag> --artifact source keeps WAR data" 0 "source compile" -- ct
 [ "$(pin '' artifact)" = "source" ] && [ "$(pin '' war_sha256)" = "$CARLOS_WAR_SHA" ] \
   && ok "forced-source pin retained WAR url+sha (flip-back is offline)" || bad "war data lost on forced-source pin"
 assert_run "set <tag> flips back to WAR without extra state" 0 "published WAR" -- ctl source set 2026.08.0-alpha2
-assert_run "set --drugref master pins branch HEAD sha" 0 "branch master HEAD" -- ctl source set --drugref master
+assert_run "set --drugref main pins branch HEAD sha" 0 "branch main HEAD" -- ctl source set --drugref main
 [ "$(pin .drugref ref)" = "$DRUGREF_SHA" ] && ok "drugref branch pin carries the commit sha" || bad "drugref branch pin sha"
 assert_run "source update moves drugref back to its release" 0 "v1.0.0rc2" -- ctl source update
 assert_run "set unknown tag with --artifact war refuses" 1 "not a release tag" -- ctl source set no-such-tag-xyz --artifact war

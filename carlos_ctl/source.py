@@ -10,7 +10,7 @@ and its own pin:
 - <APP>_REF=auto (the default) resolves per policy — the newest
   NON-prerelease GitHub release of the app's repo by publish time, else the
   newest prerelease, else the HEAD of <APP>_SOURCE_BRANCH (`main` for
-  carlos-emr/carlos, its stable/release branch; `master` for
+  carlos-emr/carlos, its stable/release branch; `main` for
   carlos-emr/drugref2026, its default and only long-lived branch) — and
   then PINS the answer in
   $EMR_HOME/build/ (.source-pin for CARLOS, .source-pin.drugref for
@@ -19,14 +19,15 @@ and its own pin:
   because an operator ran `carlos-ctl source update` (or `set`/`clear`).
 - Any other <APP>_REF value is a MANUAL pin with exactly the historical
   semantics: no API call, no pin file, source compile of that ref — a
-  branch name like `develop`/`master`, a tag, or a 40-hex SHA (unless
+  branch name like `develop`/`main`, a tag, or a 40-hex SHA (unless
   <APP>_ARTIFACT=war plus explicit <APP>_WAR_URL/<APP>_WAR_SHA256).
 - <APP>_ARTIFACT=auto prefers a release's published WAR asset
   (sha256-verified in-image) and falls back to compiling that release's
   source; `war`/`source` force one side. The choice made under `auto` is
   persisted in the pin. WAR asset naming differs per repo: CARLOS releases
-  ship `carlos-<tag>.war`, DrugRef releases ship a fixed-name
-  `drugref2.war` — each app lists its accepted names.
+  ship `carlos-<tag>.war`, DrugRef releases `drugref2-<tag>.war` (up to
+  v1.0.0rc2, a fixed-name `drugref2.war`) — each app lists its accepted
+  names.
 - <APP>_ARTIFACT=image (OPT-IN only — auto never selects it) skips the
   local build entirely: the pinned release's PREBUILT image (published by
   carlos-podman's publish-images workflow to <APP>_IMAGE_REPO) is pulled by
@@ -94,9 +95,9 @@ CARLOS = AppSource(
     pin_file=".source-pin",
     war_names=("carlos-{tag}.war",),
 )
-# DrugRef's release workflow uploads the WAR under its fixed build name
-# (drugref2.war, e.g. release v1.0.0rc2); accept a tag-suffixed name too so
-# a future workflow change does not silently demote releases to source.
+# DrugRef releases from 1.0.0 upload drugref2-<tag>.war. v1.0.0rc2 uploaded
+# the WAR under its fixed build name, drugref2.war, which stays accepted so
+# that release still deploys its WAR rather than compiling its source.
 DRUGREF = AppSource(
     label="DrugRef",
     repo="carlos-emr/drugref2026",
@@ -966,7 +967,7 @@ def _resolve_set_spec(runner: Runner, app: AppSource, spec: str, artifact: str) 
     (kind=manual, source compile — there is no release to hang a WAR off);
     anything else asks the API — a matching release tag pins that release
     (WAR-first unless --artifact source), otherwise the spec is treated as a
-    branch name (so `source set develop` / `source set --drugref master`
+    branch name (so `source set develop` / `source set --drugref main`
     pins that branch's CURRENT head, sticky until the next update/set)."""
     s = runner.settings
     # An explicit --artifact wins over <APP>_ARTIFACT for THIS pin on EVERY
