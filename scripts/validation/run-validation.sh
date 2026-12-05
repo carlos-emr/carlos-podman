@@ -67,7 +67,7 @@ CARLOS_ARTIFACT=auto
 CARLOS_SOURCE_BRANCH=main
 DRUGREF_REF=auto
 DRUGREF_ARTIFACT=auto
-DRUGREF_SOURCE_BRANCH=master
+DRUGREF_SOURCE_BRANCH=main
 EOF
 
 # ---- 2. throwaway CA + hosts redirect --------------------------------------

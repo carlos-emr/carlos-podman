@@ -161,7 +161,7 @@ CARLOS_ARTIFACT=auto
 CARLOS_SOURCE_BRANCH=main
 DRUGREF_REF=auto
 DRUGREF_ARTIFACT=auto
-DRUGREF_SOURCE_BRANCH=master
+DRUGREF_SOURCE_BRANCH=main
 EOF
     chmod 0600 "$home/container/carlos-app.env"
     printf 'db_username=carlos\ndb_password=app-pw\n' > "$home/container/conf/carlos/carlos.properties"
@@ -418,7 +418,7 @@ refute "a full-width grant produces no subid warning" \
 # a manual moving-branch source ref.
 HRELREF="$WORK/h-relref"; mk_home "$HRELREF"
 touch "$HRELREF/build/Containerfile" "$HRELREF/build/Containerfile.drugref"
-printf 'CARLOS_REF=develop\nDRUGREF_REF=master\n' >> "$HRELREF/container/carlos-app.env"
+printf 'CARLOS_REF=develop\nDRUGREF_REF=main\n' >> "$HRELREF/container/carlos-app.env"
 refute "release mode refuses a moving (non-40-hex) source ref" \
     ctle "$HRELREF" CARLOS_BUILD_MODE=release -- build
 assert "rollback retags both images and re-plays" ctl "$HBD" rollback
@@ -481,7 +481,7 @@ assert "a no-release repo falls back to the branch HEAD sha" \
         python3 -m carlos_ctl.cli source update >/dev/null 2>&1 \
         && grep -q '\"kind\": \"branch\"' '$HSRC/build/.source-pin'"
 # DrugRef manual/sticky flows: set --drugref targets the DrugRef pin only,
-# and its no-release fallback honors DRUGREF_SOURCE_BRANCH (master).
+# and its no-release fallback honors DRUGREF_SOURCE_BRANCH (main).
 assert "source set --drugref <sha> pins DrugRef offline" \
     ctle "$HSRC" STUB_GH_DOWN=1 -- source set --drugref 4444444444444444444444444444444444444444
 m=$(mark)
@@ -490,10 +490,10 @@ assert "the DrugRef sha pin becomes DRUGREF_REF" \
     log_since "$m" "DRUGREF_REF=4444444444444444444444444444444444444444"
 refute "a bare-commit DrugRef pin compiles from source (no WAR stage)" \
     bash -c "tail -n +$((m + 1)) '$STUBLOG' | grep -q DRUGREF_WAR_STAGE=download"
-assert "a no-release DrugRef repo falls back to its master branch HEAD" \
+assert "a no-release DrugRef repo falls back to its main branch HEAD" \
     bash -c "cd '$ROOT' && STUB_GH_DR_RELEASES=none EMR_HOME='$HSRC' \
         python3 -m carlos_ctl.cli source update >/dev/null 2>&1 \
-        && grep -q '\"branch\": \"master\"' '$HSRC/build/.source-pin.drugref'"
+        && grep -q '\"branch\": \"main\"' '$HSRC/build/.source-pin.drugref'"
 # Prerelease-only repo — TODAY's live carlos-emr/carlos state (one prerelease,
 # 2026.08.0-alpha1, shipping a WAR): the fresh-install path must resolve it,
 # pin it, and build from its WAR end to end.
