@@ -1577,7 +1577,7 @@ if zonepair_run "$WORK/zonepair-mode" "$WORK/zonepair-mode.log" || \
    ! grep -qF "$zp_dir/nginx-limits.conf has mode 0640" "$WORK/zonepair-mode.log" || \
    ! grep -qF "$zp_dir/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf has mode 0600" \
        "$WORK/zonepair-mode.log" || \
-   ! grep -qF "chmod 0644 $zp_dir/nginx-limits.conf" "$WORK/zonepair-mode.log"; then
+   ! grep -qF "give the new file mode 0644" "$WORK/zonepair-mode.log"; then
     echo "FAIL: mounted WAF files the WAF's nginx cannot read were NOT refused, each named:"
     tail -20 "$WORK/zonepair-mode.log"
     fail=1
@@ -1643,8 +1643,7 @@ if zonepair_run "$WORK/zonepair-swept" "$WORK/zonepair-swept.log" \
    ! grep -qF "the ownership sweep later in this play hands it to the service user" \
        "$WORK/zonepair-swept.log" || \
    ! grep -qF "(its owner is ${zp_uname:-$zp_uid} and its group ${zp_gname:-$zp_gid} until then)" \
-       "$WORK/zonepair-swept.log" || \
-   ! grep -qF "chmod 0644 $zp_dir/nginx-limits.conf" "$WORK/zonepair-swept.log"; then
+       "$WORK/zonepair-swept.log"; then
     echo "FAIL: mounted WAF files the ownership sweep will hand to the service user were NOT refused, each named:"
     tail -20 "$WORK/zonepair-swept.log"
     fail=1
@@ -1665,7 +1664,9 @@ fi
 if ! zonepair_run "$WORK/zonepair-linked-out" "$WORK/zonepair-linked-out.log" \
         -e "carlos_service_uid=$zp_service_uid" -e "carlos_service_gid=$zp_service_uid" \
         -e "_carlos_sweep_subuid_file=$WORK/zonepair-subuid-sweeps" || \
-   ! grep -qF "WARNING: $zp_dir/nginx-limits.conf has mode 0640" "$WORK/zonepair-linked-out.log"; then
+   ! grep -qF "WARNING: $zp_dir/nginx-limits.conf has mode 0640" "$WORK/zonepair-linked-out.log" || \
+   ! grep -qF "new file mode 0644 and use mv -T" "$WORK/zonepair-linked-out.log" || \
+   grep -qF "chmod 0644 $zp_dir/nginx-limits.conf" "$WORK/zonepair-linked-out.log"; then
     echo "FAIL: a mounted WAF file a link reaches outside the sweep roots was not passed with a WARNING:"
     tail -20 "$WORK/zonepair-linked-out.log"
     fail=1
@@ -1711,9 +1712,15 @@ if zonepair_run "$WORK/zonepair-linked-swept" "$WORK/zonepair-linked-swept.log" 
         -e "_carlos_sweep_subuid_file=$WORK/zonepair-subuid-sweeps" || \
    ! grep -qF "$zp_dir/nginx-limits.conf has mode 0640" "$WORK/zonepair-linked-swept.log" || \
    ! grep -qF "the ownership sweep later in this play hands it to the service user" \
-       "$WORK/zonepair-linked-swept.log"; then
+       "$WORK/zonepair-linked-swept.log" || \
+   ! grep -qF "Use mv -T to move the new file over the mount path" "$WORK/zonepair-linked-swept.log" || \
+   grep -qF "chmod 0644 $zp_dir/nginx-limits.conf" "$WORK/zonepair-linked-swept.log"; then
     echo "FAIL: a restricted WAF symlink target in another sweep root was not refused:"
     tail -20 "$WORK/zonepair-linked-swept.log"
+    fail=1
+elif [[ "$(stat -c %a "$zp_tomcat/nginx-limits.conf")" != 640 ]] || \
+     [[ ! -L "$zp_dir/nginx-limits.conf" ]]; then
+    echo "FAIL: the WAF readability check changed the mounted link or its target"
     fail=1
 fi
 # 3. Accepted: a fresh host (nothing installed: the shipped pair), an operator

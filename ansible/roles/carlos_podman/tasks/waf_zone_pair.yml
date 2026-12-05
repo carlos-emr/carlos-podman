@@ -234,9 +234,10 @@
       {{ _whose }}: it could read the file only through the permission granted
       to others. The WAF would fail at its next start and take the HTTPS front
       door down, so the play stops here, before it moves any data, installs
-      any WAF file or re-renders a pod. Give the file the mode the play
-      installs it with, as it holds no secret: chmod 0644
-      {{ carlos_conf_dir }}/{{ item.item }}. Then re-run the play.
+      any WAF file or re-renders a pod. Create a fresh WAF configuration file
+      beside the mount path. Keep secrets out of it and give the new file
+      mode 0644. Use mv -T to move the new file over the mount path and
+      preserve the permissions of any linked target. Then re-run the play.
   # Nothing there yet is the fresh-host case: the install step writes 0644.
   # (ansible-core renders fail_msg for every item it runs, so skip, not pass.)
   when: item.stat.exists
@@ -255,9 +256,10 @@
       user in the pod's user namespace, and can read the file only if that
       owner or group is its own there, which this play cannot check. If it is
       not, the WAF fails at its next start and takes the HTTPS front door
-      down. Unless you mapped the file to the WAF's user on purpose, give it
-      the mode the play installs it with: chmod 0644
-      {{ carlos_conf_dir }}/{{ item.item }}.
+      down. Unless you mapped the file to the WAF's user on purpose, create
+      a fresh WAF configuration file without secrets beside the mount path.
+      Give the new file mode 0644 and use mv -T to move it over the mount
+      path, preserving the permissions of any linked target.
   # The refusal above has stopped the play over any file it can judge.
   when: item.stat.exists and not item.stat.roth
   loop: "{{ _carlos_waf_mount_stat.results }}"
