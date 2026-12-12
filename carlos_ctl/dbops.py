@@ -11,9 +11,11 @@ the host process list; SQL travels over stdin (already off-argv)."""
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import re
 import secrets as pysecrets
+import shlex
 import subprocess
 import sys
 import time
@@ -821,6 +823,7 @@ def cmd_db_migrate(runner: Runner, args: List[str]) -> int:
             f"stdin, so the client's interactive -p prompt cannot be used; set the "
             f"password in the mode-600 env file"
         )
+    phone_reminder = False
     for i, path in enumerate(paths):
         log(f"Applying {path.name} to database '{db}' (collation-pinned session)")
         with path.open("rb") as fh:
@@ -837,7 +840,125 @@ def cmd_db_migrate(runner: Runner, args: List[str]) -> int:
                 f"partially applied (CARLOS migrations are re-runnable — rerun it "
                 f"once the cause is fixed), then continue with: {remaining}"
             )
+        if not phone_reminder and path.name.startswith(("V1.0.59.71__", "V1.0.59.71.1__")):
+            phone_reminder = True
+            log(
+                "db-migrate does not apply Java migration V1.0.59.72. Finish the SQL "
+                "migrations including V1.0.59.71.1, stop the application container, then run "
+                f"carlos-ctl phone-convert --db {shlex.quote(db)} to convert phone data."
+            )
     log(f"Applied {len(paths)} migration file(s) to database '{db}'")
+    return 0
+
+
+_PHONE_CLI = "io.github.carlos_emr.carlos.phone.conversion.PhoneNumberConversionCli"
+_WEB_INF = "/usr/local/tomcat/webapps/carlos/WEB-INF"
+
+
+def _phone_options(s: Settings, args: List[str]) -> Tuple[str, str, str]:
+    usage = "usage: carlos-ctl phone-convert [--dry-run] [--local-area-code NNN] [--db NAME]"
+    db = require_db_identifier(s)
+    mode, area = "convert", ""
+    seen = set()
+    options = iter(args)
+    for flag in options:
+        if flag in seen:
+            raise CtlError(usage)
+        seen.add(flag)
+        if flag == "--dry-run":
+            mode = "dry-run"
+        elif flag == "--db":
+            db = next(options, "")
+            if not re.fullmatch(r"[A-Za-z0-9_$][A-Za-z0-9_$-]{0,63}", db):
+                raise CtlError(f"Invalid database name. {usage}")
+        elif flag == "--local-area-code":
+            area = next(options, "")
+            if not re.fullmatch(r"[2-9](?!11)[0-9]{2}", area):
+                raise CtlError(f"Use a three-digit area code, excluding service codes. {usage}")
+        else:
+            raise CtlError(usage)
+    return db, mode, area
+
+
+def _phone_counts(output: str, mode: str) -> str:
+    """Only print recognized counts, even if the image emits unexpected diagnostics."""
+    error = "Invalid phone conversion report. Check the migration state before retrying."
+    try:
+        report = json.loads(output)
+    except (ValueError, RecursionError):
+        raise CtlError(error) from None
+    if (not isinstance(report, dict) or report.get("mode") != mode
+            or report.get("route") != "container-image"):
+        raise CtlError(error)
+    counts = {k: report.get(k) for k in ("changed", "notStored", "sevenDigit", "zerosOrX",
+                                         "clinicSql")}
+    kinds = report.get("byKind")
+    skipped = report.get("skipped")
+    if not isinstance(kinds, dict) or not isinstance(skipped, list):
+        raise CtlError(error)
+    counts["skipped"] = len(skipped)
+    for key in ("converted", "cleared", "completed", "typo-fixed", "text-moved",
+                "note-added", "text-not-kept", "left", "noted", "corrected"):
+        if key in kinds:
+            counts[key] = kinds[key]
+    if any(type(n) is not int or not 0 <= n <= 2**63 - 1 for n in counts.values()):
+        raise CtlError(error)
+    return json.dumps(counts)
+
+
+def cmd_phone_convert(runner: Runner, args: List[str]) -> int:
+    """Run the Java data step separately from SQL, while Tomcat is stopped."""
+    s = runner.settings
+    db, mode, area = _phone_options(s, args)
+    password = s.get("CARLOS_DB_ROOT_PASSWORD")
+    if not password:
+        raise CtlError(f"Set CARLOS_DB_ROOT_PASSWORD in {s.env_file} before phone-convert")
+    image = s.get("CARLOS_IMAGE")
+    if not image or image.startswith("-"):
+        raise CtlError("Set CARLOS_IMAGE to the installed application image")
+
+    # Check the two containers in one snapshot under the same instance lock as play.
+    listing = runner.podman_user(["ps", "--format", "{{.Names}}"], capture=True)
+    if listing.returncode:
+        raise CtlError("Could not verify the application and database container states")
+    running = listing.stdout.splitlines()
+    if f"{s.app_pod}-carlos" in running:
+        raise CtlError(f"Stop the running {s.app_pod}-carlos container before phone-convert")
+    if f"{s.app_pod}-db" not in running:
+        raise CtlError(f"The {s.app_pod}-db container must be running")
+
+    # Probe the local image without DB access or credentials. The WAR is exploded
+    # at build time, so this works even before Tomcat has ever been started.
+    run = ["run", "--rm", "--pull=never", "--log-driver=none", "--no-healthcheck"]
+    probe = runner.podman_user([
+        *run, "--network", "none", "--entrypoint", "/usr/bin/test", image,
+        "-f", f"{_WEB_INF}/classes/{_PHONE_CLI.replace('.', '/')}.class",
+    ], capture=True)
+    if probe.returncode == 1:
+        raise CtlError("This application image has no phone conversion. Update the image first.")
+    if probe.returncode:
+        raise CtlError("Could not check the local CARLOS_IMAGE for phone conversion support")
+
+    # Join the existing DB network namespace (MariaDB listens only on loopback).
+    # Podman forwards each variable by name. Its value never enters either argv.
+    env = {
+        "FLYWAY_URL": f"jdbc:mariadb://127.0.0.1:3306/{db}",
+        "FLYWAY_USER": "root",
+        "FLYWAY_PASSWORD": password,
+    }
+    result = runner.podman_user([
+        *run, "--network", f"container:{s.app_pod}-db",
+        "--env", "FLYWAY_URL", "--env", "FLYWAY_USER", "--env", "FLYWAY_PASSWORD",
+        "--entrypoint", "java", image, "-cp", f"{_WEB_INF}/classes:{_WEB_INF}/lib/*",
+        _PHONE_CLI, mode, "--route", "container-image",
+        *(["--local-area-code", area] if area else []),
+    ], env=env, capture=True)
+    if result.returncode:
+        raise CtlError(
+            f"Phone conversion failed (exit {result.returncode}). Check database access, "
+            "the application image and the required phone SQL migrations."
+        )
+    print(_phone_counts(result.stdout, mode))
     return 0
 
 

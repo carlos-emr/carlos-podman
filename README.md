@@ -95,7 +95,8 @@ Files:
   `down [--disable]` / `enable` (app lifecycle); `status` / `logs` / `check`
   / `backup <full|binlogs|docs|verify|status|restore>` / `monitor` /
   `alert-test` / `cert-renew` (operations); `db` /
-  `db-migrate [--db <database>]` / `db-dump` / `db-backup` /
+  `db-migrate [--db <database>]` / `phone-convert [--dry-run] [--local-area-code NNN] [--db NAME]` /
+  `db-dump` / `db-backup` /
   `pma [--ttl <min>]` (break-glass); `db-users` / `seal` /
   `rotate <db|db-root|log-view|obs|age-key|restic>` (security);
   `--instance <name>` / `instances [--prune]` / `uninstall` / `setup`
@@ -362,9 +363,11 @@ sudo EMR_HOME=/usr/local/emr carlos-ctl db -e 'CREATE DATABASE IF NOT EXISTS `ca
 ```
 
 …then apply the Flyway migration files from a
-`github.com/carlos-emr/carlos` checkout in version order through one
-`carlos-ctl db-migrate` invocation — the full current Ontario file list,
-the BC guidance, and the collation rationale live in [Schema](#schema).
+`github.com/carlos-emr/carlos` checkout in version order through
+`carlos-ctl db-migrate`. An Ontario example, BC guidance
+and the collation rationale are in [Schema](#schema). For releases with
+the phone migrations, complete the [offline data conversion](#phone-conversion-after-the-sql-migrations)
+before reopening the application.
 
 **8. Fresh install only — create and load the drugref2 database** (the full
 recipe is in the [DrugRef section](#drugref), including the mandatory InnoDB
@@ -1002,6 +1005,59 @@ twins referenced above are `bc/V1.0.1__bc_schema.sql`,
 `bc/V1.0.2__bc_data.sql`, and
 `bc/V1.0.6__restore_live_legacy_bc_tables_and_reference_data.sql`; the
 upstream migration README stays authoritative for both provinces.
+
+#### Phone conversion after the SQL migrations
+
+For a release that includes the phone migrations, plan downtime and take a
+verified backup. Use the application image built from that same release.
+Keep MariaDB running and stop Tomcat before changing the schema. Pause any
+other writers to the EMR database until you finish verification.
+
+The example assumes the default service user and instance, with the earlier
+applicable SQL migrations already applied in order. Run it from
+`database/mysql/migration` in the matching application checkout. On an
+upgrade, apply only the SQL files still outstanding.
+
+```bash
+sudo runuser -u carlos -- env XDG_RUNTIME_DIR="/run/user/$(id -u carlos)" podman stop carlos-app-carlos
+sudo EMR_HOME=/usr/local/emr carlos-ctl db-migrate \
+    common/V1.0.59.71__phone_number_columns_and_archive.sql \
+    common/V1.0.59.71.1__complete_adopted_phone_columns.sql
+sudo EMR_HOME=/usr/local/emr carlos-ctl phone-convert --dry-run
+```
+
+`db-migrate` runs SQL files only. The separate `phone-convert` command
+performs the data conversion corresponding to Java migration V1.0.59.72.
+It uses the local `CARLOS_IMAGE`, connects over the database container's
+loopback network and reads the same root password as `db-migrate`. The
+image must include the conversion class. Neither command creates a Flyway
+history entry for the Java migration.
+
+Read the dry-run counts before choosing an area code. If the clinic has
+confirmed one local area code for its seven-digit numbers, add
+`--local-area-code NNN` to **both** the preview and the conversion,
+replacing NNN with that code. Without it, incomplete numbers move out of
+the phone fields and their originals remain in the archive. A later run
+cannot infer the area code from the cleared fields. Use the same
+`--db NAME` on both commands if you overrode the database for
+`db-migrate`.
+
+```bash
+sudo EMR_HOME=/usr/local/emr carlos-ctl phone-convert
+```
+
+The command prints counts only. Check `notStored` and `left` for unresolved
+values and investigate unexpected `skipped` counts before reopening access.
+A second run against unchanged, converted data reports zero changes. If the
+command fails, keep the application stopped, check database connectivity
+and the image and schema versions, then retry. Once verified, start the
+application again or continue the fresh install with the remaining schema
+and deployment steps.
+
+```bash
+sudo runuser -u carlos -- env XDG_RUNTIME_DIR="/run/user/$(id -u carlos)" podman start carlos-app-carlos
+sudo EMR_HOME=/usr/local/emr carlos-ctl check
+```
 
 ## What changed vs. the old openo-app pod
 
@@ -3781,8 +3837,7 @@ with direct egress.
   host-firewall render checks, credential-character asserts, and a
   render→CLI lockstep pass. Skips itself with a notice when
   `ansible-playbook` is absent, so the CLI suite stays runnable anywhere.
-- **`tests/db-migrate-integration.sh`** — the one non-hermetic test in
-  `tests/`: proves `db-migrate`'s collation contract against a REAL
+- **`tests/db-migrate-integration.sh`** proves `db-migrate`'s collation contract against a REAL
   MariaDB 11.4+ server (the role-pinned image). It reproduces the
   `ERROR 1267` abort on the actual upstream V1.0.7 migration in an
   unpinned utf8mb4 session, recovers the partially-migrated database
@@ -3794,6 +3849,13 @@ with direct egress.
   to run on a host with a live `carlos-app-db` container — disposable
   hosts/CI only. **Not part of `make check`** (which stays hermetic);
   run it via `make db-migrate-int` or directly.
+
+- **`tests/phone-convert-integration.sh`** runs separately on a disposable
+  host with root and Podman. It applies the two phone SQL files to synthetic
+  data and verifies the dry run, stored phone fields, archive rows and
+  repeat conversion. Set `CARLOS_IMAGE` to a locally built application image
+  available to root and `CARLOS_MIGRATIONS_DIR` to the matching checkout's
+  `database/mysql/migration` directory.
 
 What the harness deliberately does NOT cover: live `podman kube play`
 behavior, the restore drill's binlog-replay leg, and the WAF/login cookie

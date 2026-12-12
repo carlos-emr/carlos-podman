@@ -228,7 +228,9 @@ env_set() {  # env_set <home> <KEY> <VALUE> — upsert into the fabricated env f
 mark() { wc -l < "$STUBLOG" 2>/dev/null || echo 0; }
 log_since() {  # log_since <line> <grep-args...>
     local n="$1"; shift
-    tail -n +"$((n + 1))" "$STUBLOG" | grep -q "$@"
+    # Read the entire slice. Under pipefail, grep -q can make tail exit on SIGPIPE
+    # when a matching line precedes a full pipe of later container calls.
+    tail -n +"$((n + 1))" "$STUBLOG" | grep "$@" >/dev/null
 }
 
 : > "$STUBLOG"
@@ -736,6 +738,21 @@ refute "db-migrate refuses a missing file up front (nothing applied)" \
     ctle "$HDM" STUB_PS="carlos-app-db" -- db-migrate "$DMDIR/nope.sql"
 refute "db-migrate refuses when the db container is not running" \
     ctle "$HDM" STUB_PS="" -- db-migrate "$DMDIR/V1.0.7__restore_phcp.sql"
+
+# The image-based conversion shares the database network, with no passwords on argv.
+m=$(mark)
+assert "phone-convert launches the dry run after SQL migration" \
+    ctle "$HDM" STUB_PS="carlos-app-db" -- phone-convert --dry-run --local-area-code 604
+assert "the image receives the offline conversion arguments" \
+    log_since "$m" "PhoneNumberConversionCli dry-run --route container-image --local-area-code 604"
+assert "the Java database URL uses in-pod loopback" \
+    log_since "$m" "forwarded-env FLYWAY_URL=jdbc:mariadb://127.0.0.1:3306/carlos"
+assert "the database credential reached the container environment" \
+    log_since "$m" "forwarded-env FLYWAY_PASSWORD=test-root-pw"
+refute "phone-convert keeps the password off the Podman command line" \
+    log_since "$m" "^podman .*test-root-pw"
+refute "phone-convert refuses an online application" \
+    ctle "$HDM" STUB_PS="carlos-app-db carlos-app-carlos" -- phone-convert
 
 # ============================ db-backup argument contract ===========================
 # db-backup writes a PLAINTEXT-PHI physical copy of the datadir into a

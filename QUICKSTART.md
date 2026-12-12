@@ -663,6 +663,12 @@ sudo EMR_HOME=/usr/local/emr carlos-ctl db-migrate \
     path/to/first_migration.sql path/to/next_migration.sql
 ```
 
+For releases containing V1.0.59.71, keep the application stopped while
+applying that SQL file and V1.0.59.71.1. Follow the
+[phone conversion procedure](README.md#phone-conversion-after-the-sql-migrations)
+to preview and run `sudo carlos-ctl phone-convert` before starting Tomcat.
+The SQL command alone leaves Java migration V1.0.59.72 outstanding.
+
 Create and load `drugref2` using the procedure in the project guide's
 [DrugRef section](README.md#drugref), including its required InnoDB conversion.
 

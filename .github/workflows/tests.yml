@@ -69,13 +69,11 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
       - name: bash syntax (harness + stubs)
         run: |
-          bash -n tests/run-tests.sh tests/ansible-checks.sh tests/db-migrate-integration.sh
-          for f in tests/stubs/*; do bash -n "$f"; done
+          for f in tests/*.sh tests/stubs/*; do bash -n "$f"; done
       - name: shellcheck (enforcing)
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
-          shellcheck -S warning tests/run-tests.sh tests/ansible-checks.sh \
-            tests/db-migrate-integration.sh tests/stubs/*
+          shellcheck -S warning tests/*.sh tests/stubs/*
       - name: python deps for the CLI under test
         run: sudo apt-get install -y -qq python3-yaml python3-bcrypt
       - name: hermetic e2e suite

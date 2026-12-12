@@ -35,6 +35,15 @@ fi
 if [[ " $* " == *" -e RESTIC_PASSWORD "* ]]; then
     echo "forwarded-env RESTIC_PASSWORD=${RESTIC_PASSWORD:-}" >> "$LOG"
 fi
+# Run only for the Java invocation. The preceding class probe has no credentials.
+if [[ " $* " == *" --env FLYWAY_PASSWORD "* ]]; then
+    echo "forwarded-env FLYWAY_PASSWORD=${FLYWAY_PASSWORD:-}" >> "$LOG"
+    echo "forwarded-env FLYWAY_URL=${FLYWAY_URL:-}" >> "$LOG"
+    mode=convert
+    [[ "$*" == *" dry-run --route "* ]] && mode=dry-run
+    printf '{"mode":"%s","route":"container-image","changed":2,"notStored":0,"sevenDigit":1,"zerosOrX":0,"clinicSql":0,"byKind":{"left":0},"skipped":[]}\n' "$mode"
+    exit 0
+fi
 # db-migrate execs carry --init-command=<session pin> (issue #17): record the
 # stdin SQL so the harness can assert the migration content reached the client
 # in the SAME pinned session; STUB_MIGRATE_FAIL drives the fail-fast leg.
