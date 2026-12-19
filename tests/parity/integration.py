@@ -132,8 +132,7 @@ def run(runner, options):
 
     def start(data):
         pod(["kube", "play", "--network", "none", "-"], input_text=yaml.safe_dump(data), check=True)
-        if not dbops.wait_db_accepting(runner, s.get("CARLOS_DB_ROOT_PASSWORD"), 180)[0]:
-            raise CtlError("database unavailable")
+        install.wait_database(runner, 180)
 
     def stop():
         pod(["pod", "stop", "--time", "90", s.app_pod], check=True)

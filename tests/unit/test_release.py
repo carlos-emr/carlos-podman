@@ -295,3 +295,15 @@ def test_failed_backup_and_failed_probe_are_resumable(mk_runner, monkeypatch, pr
     assert events.count("backup") == 2 and events.count("probe") == 2
     assert not pending.exists() and not maintenance.exists()
     assert install.load(install.location(s, "release.json"))["snapshot"] == "a" * 64
+
+
+def test_socket_only_bootstrap_server_never_gets_credentials(mk_runner):
+    runner = mk_runner("CARLOS_DB_ROOT_PASSWORD=test-only\n")
+    runner.script("bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/3306", rc=1)
+    with pytest.raises(CtlError, match="loopback listener"):
+        install.wait_database(runner, timeout=0)
+    assert not runner.called_with("MYSQL_PWD")
+    runner.results.clear()
+    install.wait_database(runner)
+    assert runner.called_with("MYSQL_PWD")
+    assert "test-only" not in str(runner.calls)

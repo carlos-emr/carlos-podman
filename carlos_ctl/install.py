@@ -189,6 +189,25 @@ def stop(runner: Runner, pod: str, unit: str) -> None:
         raise CtlError(f"could not verify whether {pod} is running")
 
 
+def wait_database(runner: Runner, timeout: float = 300) -> None:
+    # MariaDB's entrypoint starts a socket-only temporary server, then sets
+    # the root hash just before stopping it. Even a successful socket query
+    # at that point can race shutdown. Wait for the final loopback listener.
+    deadline = time.monotonic() + timeout
+    while runner.podman_user(
+        ["exec", runner.settings.app_pod + "-db", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/3306"],
+        quiet=True,
+    ).returncode:
+        if time.monotonic() >= deadline:
+            raise CtlError("MariaDB did not open its loopback listener")
+        time.sleep(2)
+    ready, _ = dbops.wait_db_accepting(
+        runner, secrets.need_db_password(runner), max(0, deadline - time.monotonic())
+    )
+    if not ready:
+        raise CtlError("MariaDB did not accept the root connection")
+
+
 def database(runner: Runner) -> None:
     s = runner.settings
     stop(runner, s.waf_pod, s.waf_pod)
@@ -198,8 +217,7 @@ def database(runner: Runner) -> None:
     runner.podman_user(
         ["kube", "play", "--network", s.net_name, "-"], input_text=yaml.safe_dump(spec), check=True
     )
-    if not dbops.wait_db_accepting(runner, secrets.need_db_password(runner), 300)[0]:
-        raise CtlError("maintenance database unavailable")
+    wait_database(runner)
 
 
 def snapshot(runner: Runner) -> str:
