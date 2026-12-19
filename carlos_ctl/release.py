@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Tuple
 
 from .config import Settings
 from .runner import Runner
-from .util import CtlError, atomic_write, chown_to_service_user, log, set_kv
+from .util import CtlError, atomic_write, log, set_kv
 
 ROOT = Path(__file__).resolve().parents[1] / "release"
 TARGETS = ("carlos", "drugref", "renderer", "provisioner")
@@ -161,23 +161,78 @@ def check_images(runner: Runner, images: Props) -> None:
 
 
 def province(s: Settings) -> str:
-    raw = s.get("CARLOS_PROVINCE").lower()
-    if not raw and s.properties_file.exists():
-        raw = values(s.properties_file.read_text()).get("billregion", "").lower()
-    if raw in ("generic", "other"):
-        return "on"
-    if raw not in ("on", "bc"):
+    def normalize(value: str) -> str:
+        choice = value.strip().lower()
+        return "on" if choice in ("generic", "other") else choice
+
+    inventory = normalize(s.get("CARLOS_PROVINCE"))
+    installed = ""
+    if s.properties_file.is_file():
+        installed = normalize(values(s.properties_file.read_text()).get("billregion", ""))
+    if installed and inventory and installed != inventory:
+        raise CtlError(
+            "inventory province conflicts with installed billregion. "
+            "Check the clinic identity before maintenance"
+        )
+    if (installed or inventory) not in ("on", "bc"):
         raise CtlError("set carlos_billing_province to ON or BC in the playbook")
-    return raw
+    return installed or inventory
+
+
+# These keys are also read by literal key=value consumers (init, seal, rotation).
+# Normalize the single definition before handing the file to those consumers.
+_MANAGED = {
+    "billregion",
+    "project_home",
+    "carlos.flyway.onBoot",
+    "carlos.flyway.locations",
+    "db_reporting_username",
+    "db_reporting_password",
+    "db_username",
+    "db_user",
+    "db_password",
+    "db_driver",
+    "db_url",
+    "drugref_url",
+    "BASE_DOCUMENT_DIR",
+    "tomcat_path",
+    "INVOICE_DIR",
+    "FAX_INCOMING_DIR",
+    "INTEGRATOR_LOGGING_ENABLED",
+}
+
+
+def _property(line: str) -> Tuple[str, str]:
+    line = line.lstrip(" \t\f")
+    if not line or line.startswith(("#", "!")):
+        return "", ""
+    if (len(line) - len(line.rstrip("\\"))) % 2:
+        raise CtlError("review continued Java property lines before conversion")
+    match = re.match(r"([^:= \t\f]+)[ \t\f]*(?:[:=][ \t\f]*)?(.*)", line)
+    if not match:
+        return "", ""
+    if "\\" in match[1]:
+        raise CtlError("review escaped Java property names before conversion")
+    return match[1], match[2]
+
+
+def _normalized(content: str) -> Tuple[str, Props]:
+    result: Props = {}
+    lines = []
+    for line in content.split("\n"):
+        key, value = _property(line)
+        if key in _MANAGED or key.startswith("eform_pdf_browser_"):
+            if key in result:
+                raise CtlError(f"duplicate managed Java property {key}. Keep one definition")
+            line = f"{key}={value}"
+        if key:
+            result[key] = value
+        lines.append(line)
+    return "\n".join(lines), result
 
 
 def values(content: str) -> Props:
-    result = {}
-    for line in content.splitlines():
-        match = re.match(r"^\s*([A-Za-z0-9_.-]+)\s*[=:]\s*(.*)$", line)
-        if match:
-            result[match[1]] = match[2]
-    return result
+    return _normalized(content)[1]
 
 
 def overlay(content: str) -> Tuple[str, List[str]]:
@@ -187,14 +242,12 @@ def overlay(content: str) -> Tuple[str, List[str]]:
     file. Keep explicit site, credential and clinical choices (including no).
     """
     stock = set((ROOT / "legacy.sha256").read_text().splitlines())
-    lines = content.splitlines()
+    lines = content.split("\n")
     candidates = [line for line in lines if hashlib.sha256(line.encode()).hexdigest() in stock]
     if len(candidates) < 50:  # a site overlay, not the old generated file
         return content, []
-    if any(line.endswith("\\") for line in lines):
-        raise CtlError("review continued Java property lines before conversion")
     remove = set(candidates)
-    source_keys = [line.partition("=")[0] for line in lines]
+    source_keys = [_property(line)[0] for line in lines]
     for line in candidates:
         if source_keys.count(line.partition("=")[0]) != 1:
             remove.discard(line)
@@ -224,11 +277,16 @@ def changes(s: Settings, token: str) -> Props:
 def config_diff(s: Settings, apply: bool = False) -> int:
     content = s.properties_file.read_text()
     migrated, removed = overlay(content)
-    props = values(migrated)
+    migrated, props = _normalized(migrated)
+    drugref = s.drugref_properties_file
+    original_drugref = drugref.read_text() if drugref.is_file() else ""
+    drugref_content, _ = _normalized(original_drugref)
     token = props.get("eform_pdf_browser_service_url", "").split("/")[-1]
     if not re.fullmatch("[0-9a-f]{64}", token):
         token = secrets.token_hex(32)
     updates = changes(s, token)
+    if not props.get("INTEGRATOR_LOGGING_ENABLED"):
+        updates["INTEGRATOR_LOGGING_ENABLED"] = "false"
     # Match the old role's literal defaults only. Leave site paths untouched.
     if props.get("tomcat_path") == "/var/lib/tomcat/":
         updates["tomcat_path"] = "/usr/local/tomcat/"
@@ -247,10 +305,14 @@ def config_diff(s: Settings, apply: bool = False) -> int:
     print("manage DrugRef db_driver, db_url")
     if not apply:
         return 0
-    if removed:
-        atomic_write(s.properties_file, migrated)
-        if not chown_to_service_user(s.properties_file, s.service_user):
-            raise CtlError("could not hand site overlay to the service user")
+    if not drugref.is_file():
+        raise CtlError("missing DrugRef properties. Re-run the role")
+    for path, old, new in (
+        (s.properties_file, content, migrated),
+        (drugref, original_drugref, drugref_content),
+    ):
+        if old != new:
+            atomic_write(path, new, owner=path.stat())
     for key, value in updates.items():
         set_kv(s.properties_file, key, value)
     set_kv(s.drugref_properties_file, "db_driver", "org.mariadb.jdbc.Driver")

@@ -76,7 +76,7 @@ def test_no_floating_release_packages(tmp_path):
             release.verify(path, digest)
 
 
-@pytest.mark.parametrize("verb", sorted(install.WRITES | {"db-migrate", "cert", "waf"}))
+@pytest.mark.parametrize("verb", sorted(install.WRITES | {"db-migrate"}))
 def test_locking(verb):
     assert cli._gating(verb, []) == (True, True)
 
@@ -87,6 +87,8 @@ def test_maintenance_excludes_scheduled_backup(mk_settings):
         with install.release_lock(s, "backup", ["binlogs"]):
             with pytest.raises(CtlError), install.release_lock(s, "upgrade", []):
                 pytest.fail("overlapping maintenance")
+        with pytest.raises(CtlError), install.release_lock(s, "backup", ["restore"]):
+            pytest.fail("restore overlapped a backup")
     with install.release_lock(s, "install", []):
         with pytest.raises(CtlError), install.release_lock(s, "backup", ["full"]):
             pytest.fail("backup ran during maintenance")
@@ -149,7 +151,9 @@ def test_database_only_and_full_spec_are_separate(tmp_path):
     maintenance = podspec.database_only(pod)["spec"]
     assert [c["name"] for c in maintenance["containers"]] == ["db"]
     assert [v["name"] for v in maintenance["volumes"]] == ["db"]
-    managed = podspec.managed(pod, dict.fromkeys(release.TARGETS, "local"), tmp_path)
+    managed = podspec.managed(
+        pod, dict.fromkeys(release.TARGETS, "local"), tmp_path, tmp_path / "run"
+    )
     full = {c["name"]: c for c in managed["spec"]["containers"]}
     assert set(full) == {"carlos", "drugref", "renderer", "db", "vmagent", "mysqld-exporter"}
     assert set(v["name"] for v in full["renderer"]["volumeMounts"]) == {
@@ -158,7 +162,12 @@ def test_database_only_and_full_spec_are_separate(tmp_path):
     }
     assert full["renderer"]["securityContext"]["runAsNonRoot"]
     assert "ports" not in full["renderer"]
+    scratch = next(v for v in managed["spec"]["volumes"] if v["name"] == "renderer-scratch")
+    assert scratch["hostPath"]["path"] == str(tmp_path / "run/runtime/renderer-scratch")
     assert "--no-sandbox" not in yaml.safe_dump(managed)
+    init = {c["name"]: c for c in managed["spec"]["initContainers"]}
+    assert "db_username=carlos" in init["carlos-init"]["command"][-1]
+    assert "db_user=drugref" in init["drugref-init"]["command"][-1]
     assert len(pod["spec"]["containers"]) == 5
     pod["spec"]["containers"][0]["ports"] = [{"hostPort": 3306}]
     with pytest.raises(CtlError):
@@ -229,9 +238,9 @@ def test_pull_preserves_role_and_managed_image_discovery(mk_runner, tmp_path):
     assert not runner.called_with("pull", "localhost/clinic-carlos:v3")
 
 
-@pytest.mark.parametrize("province", ["on", "bc"])
-def test_failed_backup_and_failed_probe_are_resumable(mk_runner, monkeypatch, province):
-    runner = mk_runner(f"CARLOS_PROVINCE={province}\n")
+@pytest.fixture(params=["on", "bc"])
+def cutover(request, mk_runner, monkeypatch):
+    runner = mk_runner(f"CARLOS_PROVINCE={request.param}\n")
     s = runner.settings
     events = []
     pending = install.location(s, "pending.json")
@@ -255,10 +264,24 @@ def test_failed_backup_and_failed_probe_are_resumable(mk_runner, monkeypatch, pr
     monkeypatch.setattr(install, "database", lambda *_: events.append("database"))
     monkeypatch.setattr(install, "stop", lambda *a: events.append("stop " + a[1]))
     monkeypatch.setattr(install.dbops, "provision_db_accounts", lambda *_: True)
-    monkeypatch.setattr(release, "config_diff", lambda *a, **k: events.append("config"))
+    monkeypatch.setattr(
+        release,
+        "config_diff",
+        lambda *a, **k: events.append("config" if k.get("apply") else "plan"),
+    )
     monkeypatch.setattr(install.edge, "install_policy", lambda *_: None)
     monkeypatch.setattr(podspec, "render", lambda *_: None)
     monkeypatch.setattr(lifecycle2, "_wait_container_healthy", lambda *_: True)
+
+    monkeypatch.setattr(install, "helper", lambda _runner, state, verb, *args: events.append(verb))
+    monkeypatch.setattr(install, "snapshot", lambda *_: "a" * 64)
+    monkeypatch.setattr(lifecycle2, "cmd_play", lambda *_: events.append("open") or 0)
+    return runner, events, maintenance, pending
+
+
+def test_failed_backup_and_failed_probe_are_resumable(cutover, monkeypatch):
+    runner, events, maintenance, pending = cutover
+    s = runner.settings
 
     def helper(runner, state, verb):
         events.append(verb)
@@ -284,7 +307,7 @@ def test_failed_backup_and_failed_probe_are_resumable(mk_runner, monkeypatch, pr
     monkeypatch.setattr(lifecycle2, "cmd_play", play)
     with pytest.raises(CtlError, match="restore failed"):
         install.command(runner, "upgrade", [])
-    assert events == ["database", "preflight", "backup"]
+    assert events == ["plan", "database", "preflight", "backup"]
     assert maintenance.exists() and pending.exists()
     with pytest.raises(CtlError, match="print failed"):
         install.command(runner, "finish-install", [])
@@ -293,6 +316,7 @@ def test_failed_backup_and_failed_probe_are_resumable(mk_runner, monkeypatch, pr
     assert install.command(runner, "finish-install", []) == 0
     assert events[-1] == "open" and events.count("migrate") == 1
     assert events.count("backup") == 2 and events.count("probe") == 2
+    assert events.count("validate") == 2 and events.count("config") == 1
     assert not pending.exists() and not maintenance.exists()
     assert install.load(install.location(s, "release.json"))["snapshot"] == "a" * 64
 
@@ -307,3 +331,244 @@ def test_socket_only_bootstrap_server_never_gets_credentials(mk_runner):
     install.wait_database(runner)
     assert runner.called_with("MYSQL_PWD")
     assert "test-only" not in str(runner.calls)
+
+
+def test_legacy_comments_and_java_properties(mk_settings, tmp_path, monkeypatch):
+    s = mk_settings("CARLOS_PROVINCE=BC\n")
+    stock = [f"legacy_{i}=yes" for i in range(50)]
+    (tmp_path / "legacy.sha256").write_text(
+        "\n".join(hashlib.sha256(v.encode()).hexdigest() for v in stock)
+    )
+    monkeypatch.setattr(release, "ROOT", tmp_path)
+    for path in (s.properties_file, s.drugref_properties_file):
+        path.parent.mkdir(parents=True, exist_ok=True)
+    prefix = "  # End of example \\\n! Also a comment \\\nsite.path=dir\\\\\n"
+    s.properties_file.write_text(
+        prefix + "\n".join(stock) + "\n billregion : bc\n"
+        "  carlos.flyway.onBoot migrate\n db_reporting_password : __SEALED__\n"
+    )
+    s.drugref_properties_file.write_text(" db_url : old\n db_driver legacy\n")
+    release.config_diff(s, True)
+    after = s.properties_file.read_text()
+    assert after.startswith(prefix)
+    assert "legacy_1" not in after
+    assert "billregion=BC\n" in after and "carlos.flyway.onBoot=validate\n" in after
+    assert "db_reporting_password=__SEALED__\n" in after
+    assert "INTEGRATOR_LOGGING_ENABLED=false\n" in after
+    assert "old" not in s.drugref_properties_file.read_text()
+    assert "legacy" not in s.drugref_properties_file.read_text()
+    s.drugref_properties_file.write_text("db_user=drugref\n db_user : root\n")
+    with pytest.raises(CtlError, match="duplicate managed"):
+        release.config_diff(s, True)
+    assert s.properties_file.read_text() == after
+    with pytest.raises(CtlError, match="escaped"):
+        release.values(r"bill\u0072egion=ON")
+
+
+def test_inventory_cannot_switch_existing_province(mk_runner, monkeypatch):
+    runner = mk_runner("CARLOS_PROVINCE=on\n")
+    s = runner.settings
+    s.properties_file.parent.mkdir(parents=True)
+    s.properties_file.write_text("billregion : BC\n")
+    monkeypatch.setattr(install.guard, "datadir_initialized", lambda *_: True)
+    with pytest.raises(CtlError, match="province conflicts"):
+        install.command(runner, "upgrade", [])
+    assert not runner.calls and not install.location(s, "pending.json").exists()
+
+
+def test_mutations_fenced_during_cutover(mk_runner):
+    runner = mk_runner()
+    install.save(install.location(runner.settings, "pending.json"), {})
+    for verb, args in (
+        ("db-migrate", ["patch.sql"]),
+        ("cert-renew", []),
+        ("cert", ["install"]),
+        ("waf", ["reload"]),
+    ):
+        with pytest.raises(CtlError, match="release"):
+            cli._dispatch(verb, args, runner)
+    for verb, args in (("cert", []), ("waf", []), ("cert", ["status"]), ("waf", ["tail"])):
+        assert cli._gating(verb, args) == (False, False)
+    assert not runner.calls
+
+
+def test_first_checkpoint_survives_interruption(cutover, monkeypatch):
+    runner, events, maintenance, pending = cutover
+    save = install.save
+
+    def interrupt(path, record):
+        if path == maintenance:
+            raise OSError("interrupted")
+        save(path, record)
+
+    monkeypatch.setattr(install, "save", interrupt)
+    with pytest.raises(OSError, match="interrupted"):
+        install.command(runner, "upgrade", [])
+    assert install.load(pending)["phase"] == "candidate"
+    assert events == ["plan"]
+    monkeypatch.setattr(install, "save", save)
+    assert install.command(runner, "finish-install", []) == 0
+    assert events[-1] == "open" and not pending.exists()
+
+
+def test_stamp_only_pauses_and_does_not_repeat(cutover):
+    runner, events, maintenance, pending = cutover
+    assert install.command(runner, "db-baseline", ["--stamp-only"]) == 0
+    assert events == ["plan", "database", "db-baseline"]
+    assert maintenance.exists() and install.load(pending)["phase"] == "stamped"
+    assert install.command(runner, "finish-install", []) == 0
+    assert events.count("db-baseline") == 1
+    assert events.count("migrate") == 1 and events[-1] == "open"
+
+
+def test_interrupted_stamp_requires_explicit_retry(cutover, monkeypatch):
+    runner, events, maintenance, pending = cutover
+
+    def interrupt(*args):
+        raise CtlError("stamp failed")
+
+    monkeypatch.setattr(install, "helper", interrupt)
+    with pytest.raises(CtlError, match="stamp failed"):
+        install.command(runner, "db-baseline", ["--stamp-only"])
+    assert maintenance.exists() and install.load(pending)["phase"] == "stamping"
+    with pytest.raises(CtlError, match="stamp interrupted"):
+        install.command(runner, "finish-install", [])
+    assert "open" not in events
+
+
+def _record(s, name):
+    return dict(
+        release=name,
+        images={"carlos": name},
+        schema="1.2.3",
+        province=release.province(s),
+        database="carlos",
+        phase="ready",
+    )
+
+
+def test_retry_rollback_uses_previous_images(cutover, monkeypatch):
+    runner, events, maintenance, pending = cutover
+    s = runner.settings
+    current, previous = (install.location(s, f) for f in ("release.json", "previous.json"))
+    install.save(current, _record(s, "active"))
+    install.save(previous, _record(s, "older"))
+    monkeypatch.setattr(lifecycle2, "cmd_play", lambda *_: 1)
+    with pytest.raises(CtlError, match="readiness failed"):
+        install.command(runner, "rollback", [])
+    assert maintenance.exists() and install.load(pending)["release"] == "older"
+    monkeypatch.setattr(lifecycle2, "cmd_play", lambda *_: 0)
+    install.save(previous, _record(s, "different"))
+    with pytest.raises(CtlError, match="target or schema"):
+        install.command(runner, "finish-install", [])
+    install.save(previous, _record(s, "older"))
+    assert install.command(runner, "finish-install", []) == 0
+    assert install.load(current)["images"] == {"carlos": "older"}
+    assert install.load(previous)["images"] == {"carlos": "active"}
+    assert events.count("validate") == 2 and "migrate" not in events
+
+
+def test_restore_uses_recorded_pre_upgrade_target(cutover):
+    runner, events, maintenance, pending = cutover
+    s = runner.settings
+    current = install.location(s, "release.json")
+    installed = _record(s, "newer")
+    installed["snapshot"] = "a" * 64
+    install.save(current, installed)
+    install.save(install.location(s, "previous.json"), _record(s, "older"))
+    assert install.begin_restore(runner, "a" * 64)
+    assert maintenance.exists() and install.load(pending)["phase"] == "restoring"
+    with pytest.raises(CtlError, match="restore incomplete"):
+        install.command(runner, "finish-install", [])
+    install.complete_restore(s)
+    assert install.command(runner, "finish-install", []) == 0
+    assert install.load(current)["images"] == {"carlos": "older"}
+    assert "validate" in events and "migrate" not in events
+    assert events[-1] == "open" and not maintenance.exists()
+
+
+def test_waf_start_permission_lasts_for_one_restart(cutover):
+    runner, events, _, pending = cutover
+    s = runner.settings
+    testing = install.location(s, "testing")
+    install.save(pending, {})
+    permit = s.run_secrets_dir / "start-waf"
+    with pytest.raises(CtlError, match="clinical checks"), install.edge_start(runner):
+        pytest.fail("WAF should stay closed")
+    install.save(testing, {})
+    with pytest.raises(OSError, match="restart failed"), install.edge_start(runner):
+        assert permit.is_file() and not testing.exists() and events == ["probe"]
+        raise OSError("restart failed")
+    assert not permit.exists() and pending.exists()
+
+
+@pytest.mark.parametrize("failure", ["reporting", "sync-reporting"])
+def test_report_failure_keeps_resealed_credentials_and_incomplete_marker(
+    mk_runner, monkeypatch, failure
+):
+    runner = mk_runner("CARLOS_PROVINCE=on\n")
+    s = runner.settings
+    for path in (s.properties_file, s.drugref_properties_file):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("db_password=old\ndb_reporting_password=__SEALED__\n")
+    install.save(install.location(s, "release.json"), _record(s, "active"))
+    events = []
+
+    def report(_runner, state, verb, **kwargs):
+        events.append(verb)
+        if verb == "reporting":
+            assert len(kwargs["report_password"]) == 64
+        if verb == failure:
+            raise CtlError("reporting failed")
+
+    monkeypatch.setattr(install, "helper", report)
+    monkeypatch.setattr(install.secrets, "preflight_reseal", lambda *_: None)
+    monkeypatch.setattr(install.secrets, "need_db_password", lambda *_: "test-only")
+    monkeypatch.setattr(install.secrets, "bundle_available", lambda *_: True)
+    monkeypatch.setattr(install.secrets, "cmd_seal", lambda *_: events.append("seal") or 0)
+    monkeypatch.setattr(release, "check_images", lambda *_: None)
+    with pytest.raises(CtlError, match="reporting failed"):
+        install.dbops.provision_db_accounts(runner)
+    assert events == ["reporting", "seal"] + (
+        ["sync-reporting"] if failure == "sync-reporting" else []
+    )
+    assert (s.conf_dir / ".db-provision-incomplete").exists()
+
+
+def test_resume_interrupted_rollback_metadata_swap(cutover, monkeypatch):
+    runner, events, maintenance, pending = cutover
+    s = runner.settings
+    current, previous = (install.location(s, f) for f in ("release.json", "previous.json"))
+    install.save(current, _record(s, "active"))
+    install.save(previous, _record(s, "older"))
+    save = install.save
+
+    def interrupt(path, record):
+        if path == previous:
+            raise OSError("metadata interrupted")
+        save(path, record)
+
+    monkeypatch.setattr(install, "save", interrupt)
+    with pytest.raises(OSError, match="metadata interrupted"):
+        install.command(runner, "rollback", [])
+    assert maintenance.exists() and install.load(pending)["replaced"]["release"] == "active"
+    assert events[-1] == "stop " + s.waf_pod
+    monkeypatch.setattr(install, "save", save)
+    assert install.command(runner, "finish-install", []) == 0
+    assert install.load(previous)["release"] == "active"
+    assert install.load(current)["release"] == "older"
+    assert "replaced" not in install.load(current)
+
+
+def test_mariadb_probe_timeout_bounds_both_calls(mk_runner, monkeypatch):
+    runner = mk_runner("CARLOS_DB_ROOT_PASSWORD=test-only\n")
+    calls = []
+    run = runner.podman_user
+
+    def probe(*args, **kwargs):
+        calls.append(kwargs.get("timeout"))
+        return run(*args, **kwargs)
+
+    monkeypatch.setattr(runner, "podman_user", probe)
+    install.wait_database(runner, timeout=3)
+    assert len(calls) == 2 and all(0 < timeout <= 3 for timeout in calls)

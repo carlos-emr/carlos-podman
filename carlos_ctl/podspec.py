@@ -38,7 +38,7 @@ def database_only(original: Pod) -> Pod:
     return pod
 
 
-def managed(original: Pod, images: Mapping[str, str], prefix_dir: Path) -> Pod:
+def managed(original: Pod, images: Mapping[str, str], prefix_dir: Path, runtime: Path) -> Pod:
     pod = deepcopy(original)
     spec = pod["spec"]
     containers = {c["name"]: c for c in spec["containers"] + spec["initContainers"]}
@@ -60,6 +60,16 @@ def managed(original: Pod, images: Mapping[str, str], prefix_dir: Path) -> Pod:
                 "/run/carlos-config/carlos.properties"
             )
             env.append({"name": "EFORM_RENDER_SANDBOX", "value": "true"})
+    # Managed instances always provision accounts before starting Tomcat.
+    # Check the assembled file (including any sealed fragment) on reboot too.
+    for name, path, key in (
+        ("carlos", "/run/carlos-config/carlos.properties", "db_username"),
+        ("drugref", "/run/drugref-config/drugref2.properties", "db_user"),
+    ):
+        containers[name + "-init"]["command"][-1] += (
+            f"""; [ "$(grep '^{key}=' {path} | sort -u)" = '{key}={name}' ] || """
+            f"""{{ echo 'Expected the managed {name} database account' >&2; exit 1; }}"""
+        )
     init = containers["carlos-init"]
     init["command"][-1] += (
         "; cd /opt/documents; find carlos -type d | while read -r path; do "
@@ -72,7 +82,15 @@ def managed(original: Pod, images: Mapping[str, str], prefix_dir: Path) -> Pod:
     spec["volumes"].extend(
         [
             {"name": "renderer-prefix", "hostPath": {"path": str(prefix_dir), "type": "Directory"}},
-            {"name": "renderer-scratch", "emptyDir": {"medium": "Memory"}},
+            # Podman 4.9 ignores emptyDir.medium. Use the same per-instance
+            # /run tmpfs handoff as the app's init container.
+            {
+                "name": "renderer-scratch",
+                "hostPath": {
+                    "path": str(runtime / "runtime" / "renderer-scratch"),
+                    "type": "DirectoryOrCreate",
+                },
+            },
         ]
     )
     spec["containers"].append(
@@ -117,5 +135,5 @@ def render(s: Settings, images: Mapping[str, str]) -> None:
     base = s.rendered_yaml.with_suffix(".base.yaml")
     if not base.exists():
         atomic_write(base, s.rendered_yaml.read_text(), 0o644)
-    pod = managed(read(s), images, s.conf_dir / "renderer")
+    pod = managed(read(s), images, s.conf_dir / "renderer", s.run_secrets_dir)
     atomic_write(s.rendered_yaml, yaml.safe_dump(pod, sort_keys=False), 0o644)

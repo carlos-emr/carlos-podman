@@ -96,10 +96,13 @@ def preflight(s, adopting=False):
         # A V1.0.2 adoption stamp deliberately skips the genesis scripts.
         # Use the packaged province-specific forward migrations as evidence
         # once available. Before the first one, use the package adoption check.
-        if sql(
-            f"SELECT COUNT(*) FROM {chr(96)}{db}{chr(96)}.flyway_schema_history "
-            "WHERE success=1 AND type='BASELINE' AND version='1.0.2'"
-        ) != "1":
+        if (
+            sql(
+                f"SELECT COUNT(*) FROM {chr(96)}{db}{chr(96)}.flyway_schema_history "
+                "WHERE success=1 AND type='BASELINE' AND version='1.0.2'"
+            )
+            != "1"
+        ):
             util.die("unrecognized Flyway history. Check the configured clinical database")
         files = {
             p: {f.name for f in (Path(dbadopt.MIGRATION_ROOT) / p).glob("V*.sql")}
@@ -145,14 +148,18 @@ def seed_drugref():
             "CREATE TABLE drugref2._carlos_seed_complete (loaded_at DATETIME NOT NULL) "
             "ENGINE=InnoDB; INSERT INTO drugref2._carlos_seed_complete VALUES (NOW());"
         )
-        marker.unlink()
     elif marker.exists():
-        util.die("interrupted DrugRef seed. Inspect and recover before resuming")
+        if (
+            "_carlos_seed_complete" not in existing
+            or sql("SELECT EXISTS(SELECT 1 FROM drugref2._carlos_seed_complete)") != "1"
+        ):
+            util.die("interrupted DrugRef seed. Inspect and recover before resuming")
     elif "_carlos_seed_complete" not in existing:
         util.warn("preserving existing DrugRef database without a completion marker")
     for table in ("cd_drug_product", "cd_drug_search"):
         if sql(f"SELECT EXISTS(SELECT 1 FROM drugref2.{table})") != "1":
             util.die("missing DrugRef data")
+    marker.unlink(missing_ok=True)
 
 
 def validate(s):
@@ -160,7 +167,7 @@ def validate(s):
         return 1
     if (
         sql(
-            f"SELECT version FROM {s.db_name}.flyway_schema_history "
+            f"SELECT version FROM {chr(96)}{s.db_name}{chr(96)}.flyway_schema_history "
             "WHERE success=1 ORDER BY installed_rank DESC LIMIT 1"
         )
         != MANIFEST["schema"]
@@ -277,10 +284,12 @@ def main(request):
     if verb == "migrate":
         return migrate(s, request["demo"])
     if verb == "reporting":
-        password = util.prop_unescape(util.prop_get(util.PROPERTIES, reporting.PASSWORD_KEY) or "")
-        if not password or password == "__SEALED__":
+        password = request["report_password"]
+        if not re.fullmatch("[a-f0-9]{64}", password):
             util.die("reporting credential unavailable")
         sql("SET SESSION sql_log_bin=0;\n" + reporting.account_sql(password))
+        return 0
+    if verb == "sync-reporting":
         if not reporting.sync_grants(s.db_name, dbops.db_root):
             util.die("reporting grant synchronization failed")
         return validate(s)

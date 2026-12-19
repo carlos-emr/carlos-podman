@@ -48,7 +48,7 @@ def fixture(runner, options):
         carlos_db_secret=s.db_secret,
         carlos_app_pod=s.app_pod,
         carlos_instance=s.instance,
-        carlos_run_secrets_dir=str(s.emr_home / "run/app"),
+        carlos_run_secrets_dir=str(s.run_secrets_dir),
         carlos_encryption_secret_key=base64.b64encode(os.urandom(32)).decode(),
         carlos_db_root_password=s.get("CARLOS_DB_ROOT_PASSWORD"),
         carlos_tomcat_keystore_password=secrets.token_hex(24),
@@ -81,7 +81,8 @@ def fixture(runner, options):
     for volume in spec["spec"]["volumes"]:
         if "hostPath" in volume:
             path = Path(volume["hostPath"]["path"])
-            path.relative_to(s.emr_home)
+            if not path.is_relative_to(s.run_secrets_dir):
+                path.relative_to(s.emr_home)
             path.mkdir(parents=True, exist_ok=True)
     for name in ("drugref", "tomcat", "mariadb", "waf"):
         shutil.copytree(ROOT / "conf" / name, s.conf_dir / name, dirs_exist_ok=True)
@@ -96,7 +97,7 @@ def fixture(runner, options):
     for path in s.emr_home.rglob("*"):
         if path.is_file():
             path.chmod(0o644)
-    for path in [s.emr_home, *s.emr_home.rglob("*")]:
+    for path in [s.emr_home, *s.emr_home.rglob("*"), *s.run_secrets_dir.rglob("*")]:
         shutil.chown(path, s.service_user, pwd.getpwnam(s.service_user).pw_gid)
     if options.services:
         (s.conf_dir / "waf/certs/privkey.pem").chmod(0o600)
@@ -199,13 +200,29 @@ def run(runner, options):
                 "CREATE TABLE drugref2.parity_site_setting (flag INT); "
                 "INSERT INTO drugref2.parity_site_setting VALUES(7)"
             )
+            # Model a crash just after the committed seed and before unlink.
+            marker = s.data_dir / "release-state/seeding-drugref"
+            marker.touch()
             install.helper(runner, state, "migrate")
+            if marker.exists():
+                raise CtlError("completed DrugRef seed still marked as interrupted")
             if (
                 before != key.read_bytes()
                 or sql("SELECT flag FROM drugref2.parity_site_setting").strip() != "7"
             ):
                 raise CtlError("repeat provisioning lost administrator or site data")
             sql("DROP TABLE drugref2.parity_site_setting")
+            active = install.location(s, "release.json")
+            install.save(
+                active,
+                dict(state, province=release.province(s), database=dbops.require_db_identifier(s)),
+            )
+            old = release.values(s.properties_file.read_text())["db_reporting_password"]
+            if not dbops.provision_db_accounts(runner):
+                raise CtlError("managed account rotation failed")
+            if old == release.values(s.properties_file.read_text())["db_reporting_password"]:
+                raise CtlError("reporting password was not rotated")
+            print("Managed account rotation and reporting grants passed", flush=True)
             compare()
         if options.suite in ("all", "restore"):
             # The fixture has no patient data. Restore to an isolated schema in the same pod.
@@ -288,12 +305,17 @@ if __name__ == "__main__":
     opts = parser.parse_args()
     if os.geteuid() or not opts.user or not pwd.getpwnam(opts.user).pw_uid:
         sys.exit("use sudo with a non-root Podman user")
-    with tempfile.TemporaryDirectory(prefix="carlos-parity-") as folder:
+    with (
+        tempfile.TemporaryDirectory(prefix="carlos-parity-") as folder,
+        tempfile.TemporaryDirectory(prefix="carlos-parity-", dir="/run") as runtime,
+    ):
+        shutil.chown(runtime, opts.user, pwd.getpwnam(opts.user).pw_gid)
         settings = Settings(
             {
                 "EMR_HOME": folder,
                 "INSTANCE": "parity" + secrets.token_hex(4),
                 "SERVICE_USER": opts.user,
+                "CARLOS_RUN_SECRETS_DIR": runtime,
                 "CARLOS_PROVINCE": opts.province,
                 "CARLOS_DB_ROOT_PASSWORD": secrets.token_hex(32),
                 **({"DB_IMAGE": opts.db_image} if opts.db_image else {}),

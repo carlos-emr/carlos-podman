@@ -284,27 +284,29 @@ def provision_db_accounts(runner: Runner) -> bool:
             f"could not chown {s.exporter_mycnf_file} to the exporter uid inside the userns "
             f"— mysqld metrics may be missing until 'carlos-ctl play'"
         )
-    # A release install gets its grants from the WAR in the helper. Keep this
-    # rotation within the existing incomplete marker and the same reseal.
-    from . import install
+    # Keep reporting failures from stranding rotated core credentials. The
+    # account change, durable handoff and grant validation are separate steps.
+    from . import install, release
 
     active = install.location(s, "release.json")
-    if active.is_file() and not install.location(s, "pending.json").exists():
-        state = install.load(active)
-        install.verify_identity(s, state)
-        set_kv(s.properties_file, "db_reporting_password", pysecrets.token_hex(32))
-        install.helper(runner, state, "reporting")
-    # All credential stores rewritten — the set is consistent again.
-    with contextlib.suppress(OSError):
-        incomplete.unlink()
+    managed = active.is_file() and not install.location(s, "pending.json").exists()
+    try:
+        if managed:
+            state = install.load(active)
+            install.verify_identity(s, state)
+            release.check_images(runner, state["images"])
+            password = pysecrets.token_hex(32)
+            install.helper(runner, state, "reporting", report_password=password)
+            set_kv(s.properties_file, "db_reporting_password", password)
+    finally:
+        if secrets_mod.bundle_available(runner):
+            log("Folding the rotated credentials into the secrets bundle")
+            if secrets_mod.cmd_seal(runner):
+                raise CtlError("could not reseal the rotated credentials")
+    if managed:
+        install.helper(runner, state, "sync-reporting")
+    incomplete.unlink(missing_ok=True)
     log("Rewrote carlos.properties, drugref2.properties, backup-db.env, and exporter.my.cnf")
-
-    # If this install is sealed (uses the SOPS+age bundle), fold the freshly
-    # rotated credentials into it and re-render /run — seal is idempotent and
-    # re-ingests the new plaintext, restoring the __SEALED__ placeholders.
-    if secrets_mod.bundle_available(runner):
-        log("Folding the rotated credentials into the secrets bundle")
-        secrets_mod.cmd_seal(runner)
     return True
 
 
@@ -424,13 +426,14 @@ def wait_db_accepting(
     drift: the probe statement carries no credential, so its stderr is safe
     to hand back for diagnosis ("Access denied" vs "Can't connect")."""
     s = runner.settings
-    deadline = time.time() + timeout
+    deadline = time.monotonic() + timeout
     last_err = ""
     while True:
         cp = runner.podman_user(
             ["exec", "-i", "-e", "MYSQL_PWD", f"{s.app_pod}-db",
              "mariadb", "-uroot", "-e", "SELECT 1"],
             env={"MYSQL_PWD": password}, capture=True, quiet=True,
+            timeout=max(0.001, min(10, deadline - time.monotonic())),
         )
         if cp.returncode == 0:
             return True, ""
@@ -444,9 +447,12 @@ def wait_db_accepting(
         # counters. Only a not-yet-accepting server is worth waiting out.
         if "access denied" in last_err.lower():
             return False, last_err
-        if time.time() >= deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             return False, last_err
-        time.sleep(2)
+        time.sleep(min(2, remaining))
+        if time.monotonic() >= deadline:
+            return False, last_err
 
 
 def maybe_adopt_default_schema(runner: Runner) -> None:

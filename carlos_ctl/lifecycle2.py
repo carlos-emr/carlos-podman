@@ -761,6 +761,8 @@ def cmd_play(runner: Runner, args: List[str]) -> int:
     if install.location(s, "maintenance").exists():
         raise CtlError("release maintenance incomplete. Use finish-install")
     managed = install.location(s, "release.json")
+    if install.location(s, "pending.json").exists() and not install.location(s, "testing").exists():
+        raise CtlError("release not ready for play. Use finish-install")
     if managed.exists() and not install.location(s, "testing").exists():
         active = install.load(managed)
         install.verify_identity(s, active)
@@ -984,8 +986,11 @@ def cmd_play(runner: Runner, args: List[str]) -> int:
         # guard semantics, and page from every timer against a dead DB.
         for svc in services:
             if svc == f"{s.waf_pod}.service":
-                install.before_edge(runner)
-            if runner.systemctl_user(["restart", svc]).returncode != 0:
+                with install.edge_start(runner):
+                    status = runner.systemctl_user(["restart", svc])
+            else:
+                status = runner.systemctl_user(["restart", svc])
+            if status.returncode != 0:
                 raise CtlError(
                     f"failed to start {svc} — deploy aborted (no go-live markers or timers "
                     f"were touched); inspect with: journalctl --user -M "
@@ -1778,7 +1783,6 @@ def cmd_check(runner: Runner) -> int:
         )
     check_swap_encryption(runner)
 
-    print(f"\n{counts['pass']} passed, {counts['fail']} failed")
     from . import install
 
     if install.location(s, "pending.json").exists():
@@ -1790,6 +1794,7 @@ def cmd_check(runner: Runner) -> int:
                 ok(f"managed {verb} passed")
             except Exception as exc:
                 bad(f"managed {verb} failed ({type(exc).__name__})")
+    print(f"\n{counts['pass']} passed, {counts['fail']} failed")
     return 0 if counts["fail"] == 0 else 1
 
 

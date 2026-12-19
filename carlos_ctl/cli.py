@@ -127,6 +127,9 @@ def _gating(verb: str, rest: List[str]) -> Tuple[bool, bool]:
     multi-instance operator always sees which instance they hit."""
     from .install import WRITES
 
+    if verb in ("cert", "waf") and (not rest or rest == ["status"] or
+                                     (verb == "waf" and rest[0] == "tail")):
+        return False, False
     if verb in WRITES or verb in _MUTATING:
         return True, True
     if verb == "backup":
@@ -213,7 +216,8 @@ def _dispatch(verb: str, args: List[str], runner: Runner) -> int:
     if verb in install.READS or verb in install.WRITES or (verb == "db-migrate" and not args):
         return install.command(runner, verb, args)
     if install.location(s, "pending.json").exists() and verb in (
-        "play", "enable", "rebuild", "rollback", "rotate", "db-users", "seal"
+        "play", "enable", "rebuild", "rollback", "rotate", "db-users", "seal", "db-migrate",
+        "cert-renew"
     ):
         raise CtlError("release in progress. Inspect release-status and use finish-install")
     if install.location(s, "release.json").exists() and verb in ("rebuild", "rollback"):
@@ -222,7 +226,7 @@ def _dispatch(verb: str, args: List[str], runner: Runner) -> int:
         return install.command(runner, "upgrade" if verb == "rebuild" else verb, [])
     if verb in ("cert", "waf"):
         from . import edge
-        if install.location(s, "pending.json").exists() and args[:1] not in (["status"], ["tail"]):
+        if install.location(s, "pending.json").exists() and _gating(verb, args)[0]:
             raise CtlError("front door fenced during release maintenance")
         return edge.cert(runner, args) if verb == "cert" else edge.waf(runner, args)
     if verb == "status":

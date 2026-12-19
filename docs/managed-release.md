@@ -37,6 +37,7 @@ needs the pinned base images and distribution package mirrors.
    runtime directory on tmpfs in `/run`. Podman 5.7 gives each container a
    separate memory-backed emptyDir. Dedicated shared directories under
    `/run` carry configuration and TLS files from init containers to consumers.
+   The renderer also uses this tmpfs for its private scratch directory.
 3. Review the plan and install.
 
 ```bash
@@ -80,7 +81,11 @@ recognizes exact stock lines of the previous full template. Existing
 PIN settings, encryption keys, custom site settings and an explicit allergy
 setting survive. Fresh installs enable allergy checking. The in-app rate
 limiter keeps its Podman setting because rootless forwarding can combine
-client addresses. The WAF blocks by default.
+client addresses. The WAF blocks by default. Integrator request logging
+stays off unless explicitly enabled. If the inventory conflicts with the
+existing `billregion`, the installer stops before maintenance. Verify the
+clinic province and correct the inventory. Resolve duplicate managed
+settings and continued property lines before applying the conversion.
 
 ```bash
 sudo carlos-ctl upgrade --plan
@@ -93,7 +98,13 @@ sudo carlos-ctl clinical-check
 
 For a pre-Flyway database run `db-baseline --dry-run` while MariaDB is
 accessible. Review the package adoption report on a copy before explicit
-`db-baseline`. An unknown database, opposite province, stale backup stamp
+`db-baseline`. The compatibility option `db-baseline --stamp-only` stops
+after the stamp and keeps the clinic offline. Check `db-info` and reconcile
+the schema before explicitly running `finish-install` to migrate. If the
+stamp itself was interrupted, inspect the history before retrying the
+baseline command.
+
+An unknown database, opposite province, stale backup stamp
 or failed restore drill blocks automatic migration. Schema updates require a
 fresh full backup, a document snapshot and a successful restore drill.
 The scratch database uses the live InnoDB page size and strict mode so
@@ -111,7 +122,17 @@ the same schema level. It cannot reverse a migration. After schema changes
 restore the matching database snapshot, documents, configuration and images
 using the [recovery instructions](../README.md). Pending work is recorded
 in `container/guard/pending.json`. Quadlet conditions keep the front door
-closed during maintenance.
+closed during maintenance. Each retry validates the database again. The
+controller permits the WAF to start only after the clinical checks pass.
+
+A live `backup restore` replaces the old acceptance record before loading
+data. If the restore fails, keep the clinic offline and rerun the restore
+after fixing the cause. On success, review `release-status` and use
+`finish-install` to validate the restored database and reopen the clinic.
+This path does not run migrations. By default it uses the committed release.
+Supplying the full pre-upgrade snapshot ID recorded on that release selects
+its predecessor when available. Verify the images and configuration match
+the point in time you are recovering, especially after binlog replay.
 
 `db-migrate` without files uses packaged Flyway. SQL files still use the
 existing collation-pinned SQL path. `db-apply-settings` restarts MariaDB

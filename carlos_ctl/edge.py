@@ -2,6 +2,7 @@
 # Copyright (C) 2026 CARLOS Contributors
 """Pod-specific operations for the two TLS consumers and the WAF."""
 
+import ipaddress
 from pathlib import Path
 from typing import Dict, List
 
@@ -119,6 +120,11 @@ def waf(runner: Runner, args: List[str]) -> int:
 def check_pair(runner: Runner, cert: Path, key: Path) -> None:
     """Compare public keys, and require a current certificate for this server."""
     server = runner.settings.get("SERVER_NAME")
+    try:
+        ipaddress.ip_address(server)
+        verification = "-verify_ip"
+    except ValueError:
+        verification = "-verify_hostname"
     runner.run(["openssl", "x509", "-noout", "-checkend", "0", "-in", str(cert)], check=True)
     runner.run(
         [
@@ -127,7 +133,7 @@ def check_pair(runner: Runner, cert: Path, key: Path) -> None:
             "-partial_chain",
             "-trusted",
             str(cert),
-            "-verify_hostname",
+            verification,
             server,
             str(cert),
         ],

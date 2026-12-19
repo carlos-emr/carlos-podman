@@ -270,9 +270,13 @@ class TestSecretsUnitReap:
         # ReadOnlyPaths={emr_home} would make the reap a silent EROFS no-op;
         # a nested ReadWritePaths for secrets-private must punch through it.
         rendered = _SECRETS_UNIT_TEMPLATE.format(
-            instance="carlos", service_uid=1000, emr_home="/usr/local/emr",
+            instance="carlos", service_uid=1000, service_user="emr", emr_home="/usr/local/emr",
             run_dir="/run/carlos-emr", age_key_file="/usr/local/emr/x",
         )
+        cleanup = next(line for line in rendered.splitlines() if line.startswith("ExecStop="))
+        assert "runuser -u emr -- /bin/rm -f" in cleanup
+        assert "/run/carlos-emr/runtime/carlos-config/carlos.properties" in cleanup
+        assert "/run/carlos-emr/runtime/drugref-config/drugref2.properties" in cleanup
         assert "ReadWritePaths=-/usr/local/emr/secrets-private" in rendered
         # and it must appear AFTER the ReadOnlyPaths line it overrides.
         assert rendered.index("ReadOnlyPaths=") < rendered.index(

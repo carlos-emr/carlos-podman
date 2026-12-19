@@ -180,9 +180,16 @@ def _restart_cert_consumers(runner: Runner) -> list:
         if label.startswith("obs") and not s.obs_enabled:
             continue
         if not runner.systemd_running():
-            warn(f"systemctl not available — cannot restart the {label} pod; it "
-                 f"still serves the OLD cert")
-            failed.append(unit)
+            network, spec = (
+                (s.edge_net_name, s.rendered_waf_yaml) if label == "waf"
+                else (s.net_name, s.rendered_obs_yaml)
+            )
+            if not spec.is_file() or runner.podman_user([
+                "kube", "play", "--replace", "--network", network, "--log-driver",
+                "journald", str(spec)
+            ]).returncode:
+                warn(f"could not re-create the {label} pod with the new certificate")
+                failed.append(unit)
             continue
         if not runner.ok(runner.systemctl_user_argv(["restart", unit])):
             warn(f"could not restart {unit} — the {label} still serves the OLD cert")

@@ -12,6 +12,10 @@
 [Unit]
 ConditionPathExists=!{{ carlos_emr_home }}/container/guard/testing
 ConditionPathExists=!{{ carlos_emr_home }}/container/guard/maintenance
+# At least one trigger must match. An uncommitted release needs the
+# controller's one-start permission in /run, which never survives reboot.
+ConditionPathExists=|!{{ carlos_emr_home }}/container/guard/pending.json
+ConditionPathExists=|{{ carlos_run_secrets_dir }}/start-waf
 Description=CARLOS EMR edge pod (ModSecurity WAF)
 # network-online.target rarely exists in a `systemd --user` manager; when it
 # is absent these two lines are inert (missing Wants=/After= are ignored). A

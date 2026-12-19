@@ -363,6 +363,39 @@ class TestRestoreToLatestOrdering:
             f"< load({load_i})"
         )
 
+    @pytest.mark.parametrize("outcome", ["dry", "failure", "success"])
+    def test_restore_invalidates_pending_acceptance_only_on_live_write(
+        self, mk_runner, monkeypatch, outcome
+    ):
+        from carlos_ctl import backup, install
+
+        runner = mk_runner("CARLOS_DB_ROOT_PASSWORD=rootpw\nCARLOS_RESTORE_CONFIRMED=carlos\n"
+                           "CARLOS_PROVINCE=bc\n")
+        ctx = self._wire(runner, monkeypatch)
+        s = runner.settings
+        monkeypatch.setattr(s, "quadlet_dir", lambda: s.emr_home / "units")
+        pending = install.location(s, "pending.json")
+        release = dict(province="bc", database="carlos", schema="9", release="active",
+                       images={"carlos": "active"})
+        install.save(install.location(s, "release.json"), release)
+        install.save(pending, dict(release, phase="validated", snapshot="a" * 64,
+                                   action="upgrade", images={"carlos": "candidate"}))
+        if outcome == "failure":
+            monkeypatch.setattr(backup, "_pipe_filtered_dump", lambda *a, **k: False)
+        try:
+            ok = backup._restore_pitr(ctx, ["--dry-run"] if outcome == "dry" else [])
+            assert ok == (outcome != "failure")
+            state = install.load(pending)
+            if outcome == "dry":
+                assert state["phase"] == "validated" and state["snapshot"] == "a" * 64
+                assert not install.location(s, "maintenance").exists()
+            else:
+                assert state["phase"] == ("restored" if ok else "restoring")
+                assert state["images"] == release["images"] and state["action"] == "restore"
+                assert "snapshot" not in state and install.location(s, "maintenance").exists()
+        finally:
+            ctx.close()
+
     def test_dry_run_never_stops_ships_or_loads(self, mk_runner, monkeypatch) -> None:
         from carlos_ctl.backup import _restore_pitr
 
@@ -995,5 +1028,7 @@ def test_restore_drill_matches_source_row_limits(mk_runner, page_size, strict):
         ]
         runner.script(query, out="32768\t0 --extra-option\n")
         assert _drill_innodb_options(ctx) == []
+        with pytest.raises(CtlError, match="live InnoDB"):
+            _drill_innodb_options(ctx, require_source=True)
     finally:
         ctx.close()

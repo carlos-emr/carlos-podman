@@ -855,7 +855,11 @@ Environment=CARLOS_ATTENDED_RECOVERY=1
 ExecStart=/usr/local/sbin/carlos-ctl secrets render
 # Wipe the unsealed plaintext on stop so a `systemctl stop` (maintenance,
 # decommission-without-reboot) doesn't leave DB credentials in the /run tmpfs.
-ExecStop=/bin/rm -f {run_dir}/carlos-db.properties {run_dir}/drugref-db.properties
+# The instance user owns the runtime directories. Clean up as that user too.
+ExecStop=/usr/sbin/runuser -u {service_user} -- /bin/rm -f \
+    {run_dir}/carlos-db.properties {run_dir}/drugref-db.properties \
+    {run_dir}/runtime/carlos-config/carlos.properties \
+    {run_dir}/runtime/drugref-config/drugref2.properties
 # Sweep any decrypted age-key tempfile the render staged in /run tmpfs
 # (age.* / age-recovery.*). The render removes them in a finally block, but a
 # SIGKILL (OOM, `systemctl kill -s KILL`) between the systemd-creds/openssl
@@ -1298,7 +1302,8 @@ def cmd_seal(runner: Runner) -> int:
     log(f"Installing {unit_path}")
     s.systemd_dir.mkdir(parents=True, exist_ok=True)
     unit_path.write_text(_SECRETS_UNIT_TEMPLATE.format(
-        instance=s.instance, service_uid=s.service_uid(), emr_home=s.emr_home,
+        instance=s.instance, service_uid=s.service_uid(),
+        service_user=s.service_user, emr_home=s.emr_home,
         run_dir=s.run_secrets_dir, age_key_file=s.age_key_file,
     ))
     unit_path.chmod(0o644)

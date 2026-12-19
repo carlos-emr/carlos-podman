@@ -944,7 +944,7 @@ def _reap_orphaned_stagings(ctx: BackupContext) -> None:
                 warn(f"reaped an orphaned restore scratch dir: {stale.name}")
 
 
-def cmd_backup(runner: Runner, args: List[str]) -> int:
+def cmd_backup(runner: Runner, args: List[str], *, require_source: bool = False) -> int:
     mode = args[0] if args else "full"
     if mode not in ("full", "binlogs", "docs", "verify", "restore", "status"):
         raise CtlError(
@@ -1016,7 +1016,7 @@ def cmd_backup(runner: Runner, args: List[str]) -> int:
             # long, and holding the lock would queue the 15-minute timers
             # behind it, degrading the advertised RPO.
             ctx.unlock()
-            if not _verify_restore(ctx):
+            if not _verify_restore(ctx, require_source=require_source):
                 return 1
             # Success stamp for the freshness monitor: OnFailure only covers
             # drills that RUN and fail — a drill whose timer silently stops
@@ -1524,7 +1524,7 @@ def _forget_own_tag(ctx: BackupContext, tag: str, keep: List[str]) -> None:
              f"tier rides on the nightly full (which hard-fails if it stays broken)")
 
 
-def _drill_innodb_options(ctx: BackupContext) -> List[str]:
+def _drill_innodb_options(ctx: BackupContext, *, require_source: bool = False) -> List[str]:
     """Restore wide provincial tables using the source server's row limits."""
     probe = ctx.db_exec(
         ["mariadb", f"-u{ctx.db_user}", "-BN", "-e",
@@ -1533,13 +1533,15 @@ def _drill_innodb_options(ctx: BackupContext) -> List[str]:
     )
     match = re.fullmatch(r"(4096|8192|16384|32768|65536)\s+([01])", (probe.stdout or "").strip())
     if probe.returncode or not match:
+        if require_source:
+            raise CtlError("cannot verify live InnoDB settings for release maintenance")
         # Keep standalone verification usable even when the source is offline.
         warn("restore drill: live InnoDB settings unavailable, using image defaults")
         return []
     return [f"--innodb-page-size={match[1]}", f"--innodb-strict-mode={match[2]}"]
 
 
-def _verify_restore(ctx: BackupContext) -> bool:
+def _verify_restore(ctx: BackupContext, *, require_source: bool = False) -> bool:
     """Weekly restore drill: prove the latest db dump AND the binlog chain
     actually restore. `restic check` only validates repository integrity, not
     that the data loads. All restic reads are --host-scoped to THIS
@@ -1653,7 +1655,7 @@ def _verify_restore(ctx: BackupContext) -> bool:
              # ceiling (1G, sized for --hex-blob doubling) or a large INSERT
              # the LIVE server accepts would fail only here (false drill
              # failure).
-             "--max-allowed-packet=1G", *_drill_innodb_options(ctx)],
+             "--max-allowed-packet=1G", *_drill_innodb_options(ctx, require_source=require_source)],
             env={"MARIADB_ROOT_PASSWORD": rootpw}, quiet=True,
         )
         if cp.returncode != 0:
@@ -2143,17 +2145,19 @@ def _restore_pitr(ctx: BackupContext, argv: List[str]) -> bool:
         # transactions and corrupt the freshly loaded database — every
         # refusal here still runs BEFORE the destructive load. Returns the
         # replay list ([] = base-dump-only), or None to refuse the restore.
+        managed_restore = False
+
         def fetch_chain(app_stopped: bool = False) -> Optional[List[str]]:
             nonlocal scratch
             # Refusals after the app-stop must say so and name the recovery
             # command; pre-confirm/pre-stop refusals (dry-run, and live
             # restores with no final ship — edge case) leave the app
             # serving and need no hint.
-            down_hint = (
-                " The carlos/drugref containers are STOPPED (the EMR front door "
-                "is DOWN) — run 'carlos-ctl play' to bring the app back up."
-                if app_stopped else ""
-            )
+            down_hint = ""
+            if app_stopped:
+                down_hint = " The carlos/drugref containers are STOPPED. The EMR is DOWN. "
+                down_hint += ("Fix the failure and retry backup restore." if managed_restore else
+                              "Run 'carlos-ctl play' to bring the app back up.")
             if not anchor:
                 return []
             scratch = Path(tempfile.mkdtemp(prefix=".restore.", dir=str(ctx.backup_dir)))
@@ -2427,12 +2431,15 @@ def _restore_pitr(ctx: BackupContext, argv: List[str]) -> bool:
         # nothing can land in the active binlog during the confirmation
         # prompt or between the ship and the load. Stop only the carlos +
         # drugref containers — NOT the pod (the db is in the same pod and the
-        # restore needs it up). `carlos-ctl play` (the post-restore step
-        # below) brings them back.
+        # restore needs it up). Managed restores must pass acceptance again.
+        from . import install
+        managed_restore = install.begin_restore(runner, snap)
         for app_ctr in (f"{s.app_pod}-carlos", f"{s.app_pod}-drugref"):
             if app_ctr in names.splitlines():
                 log(f"restore: stopping {app_ctr} so it cannot write during the overwrite")
                 if not runner.ok(runner.podman_user_argv(["stop", "-t", "20", app_ctr])):
+                    if managed_restore:
+                        raise CtlError(f"restore: cannot stop {app_ctr}. Retry backup restore")
                     warn(f"restore: could not stop {app_ctr} — it may write during the "
                          f"restore; proceeding")
 
@@ -2456,8 +2463,8 @@ def _restore_pitr(ctx: BackupContext, argv: List[str]) -> bool:
                         "the restored database (they exist only in the local, unshipped "
                         "binlogs). REFUSING before the live database is touched. The "
                         "carlos/drugref containers are STOPPED (the EMR front door is "
-                        "DOWN) — run 'carlos-ctl play' to bring the app back up, fix the "
-                        "repository access, and re-run; or re-run with "
+                        "DOWN). " + ("" if managed_restore else "Run 'carlos-ctl play'. ") +
+                        "Fix repository access and re-run, or re-run with "
                         "CARLOS_RESTORE_ACCEPT_UNSHIPPED=1 to accept the loss."
                     )
                     return False
@@ -2494,8 +2501,8 @@ def _restore_pitr(ctx: BackupContext, argv: List[str]) -> bool:
             warn("restore: dump load FAILED — the dumped schemas were DROPPED and only "
                  "partially reloaded, and the carlos/drugref containers are STOPPED (the "
                  "EMR front door is DOWN). Fix the cause and re-run 'backup restore' — the "
-                 "load is idempotent (each schema is re-created from the dump); then "
-                 "'carlos-ctl play' brings the app back up.")
+                 "load is idempotent (each schema is re-created from the dump). "
+                 "Follow the restart instructions after a successful restore.")
             return False
 
         # Replay the PRE-VALIDATED chain (fetched and checked before the load).
@@ -2561,7 +2568,8 @@ def _restore_pitr(ctx: BackupContext, argv: List[str]) -> bool:
                      "front door is DOWN). Re-running 'backup restore' is safe (the load "
                      "re-creates each schema from the dump and the replay is never "
                      "re-binlogged); see README 'If the restore fails mid-flight' for the "
-                     "manual-replay fallback, then 'carlos-ctl play' brings the app back up.")
+                     "manual-replay fallback. Follow the restart instructions after a "
+                     "successful restore.")
                 return False
             log(f"restore: replayed {len(replay)} binlog(s)")
             if stop and not will_ship:
@@ -2595,7 +2603,12 @@ def _restore_pitr(ctx: BackupContext, argv: List[str]) -> bool:
             except OSError:
                 warn("restore: could not re-anchor the chain identity — the next binlog "
                      "ship may refuse until CARLOS_ACCEPT_NEW_BINLOG_IDENTITY=1 is set once")
-        log("restore complete — restart the app so it reconnects: carlos-ctl play")
+        if managed_restore:
+            install.complete_restore(s)
+            log("Restore complete. Review release-status and run carlos-ctl finish-install "
+                "to validate the restored database and restart the matching release")
+        else:
+            log("restore complete — restart the app so it reconnects: carlos-ctl play")
         if stop:
             # The local binlog chain still carries the DISCARDED timeline tail
             # (events past the stop instant, plus anything the abandoned

@@ -2,6 +2,8 @@
 # Copyright (C) 2026 CARLOS Contributors
 # Site and pod overrides only. CARLOS loads shipped defaults from its webapp first.
 # The managed installer supplies Flyway, reporting and renderer settings.
+# Integrator SOAP payloads contain patient data. Keep them out of retained logs.
+INTEGRATOR_LOGGING_ENABLED=false
 buildtag={{ carlos_buildtag | default('carlos-podman', true) }}
 db_name={{ carlos_db_name }}?zeroDateTimeBehavior={{ carlos_jdbc_zero_date | default('round', true) }}&useOldAliasMetadataBehavior=true&jdbcCompliantTruncation=false&characterEncoding=UTF-8&connectionCollation=utf8mb4_general_ci
 db_username=root

@@ -40,9 +40,11 @@ READS = {"db-info", "db-validate", "config", "release-status", "clinical-check"}
 @contextmanager
 def release_lock(s: Settings, verb: str, args: List[str]) -> Iterator[None]:
     """Backup timers share a lock. Only database maintenance takes it exclusively."""
-    scheduled = verb == "backup" and args[:1] != ["status"]
+    scheduled = verb == "backup" and args[:1] not in (["status"], ["restore"])
     maintenance = (
-        verb in WRITES or verb in ("rollback", "rebuild") or (verb == "db-migrate" and not args)
+        verb in WRITES
+        or verb in ("rollback", "rebuild", "db-migrate")
+        or (verb == "backup" and args[:1] == ["restore"])
     )
     if not (scheduled or maintenance) or not s.emr_home.is_dir():
         yield
@@ -56,7 +58,7 @@ def release_lock(s: Settings, verb: str, args: List[str]) -> Iterator[None]:
             fcntl.flock(descriptor, mode | fcntl.LOCK_NB)
         except OSError:
             raise CtlError("backup or release maintenance in progress") from None
-        if scheduled and location(s, "pending.json").exists() and args[:1] != ["restore"]:
+        if scheduled and location(s, "pending.json").exists():
             raise CtlError("release maintenance incomplete. Scheduled backups paused")
         yield
     finally:
@@ -77,7 +79,7 @@ def load(path: Path) -> Dict[str, Any]:
 def save(path: Path, state: Dict[str, Any]) -> None:
     # This directory is included in rootless restic backups. Only persist
     # non-secret release metadata and allow-listed flags, never import arguments.
-    atomic_write(path, json.dumps(state, indent=2, sort_keys=True) + "\n", mode=0o644)
+    atomic_write(path, json.dumps(state, indent=2, sort_keys=True) + "\n", mode=0o644, durable=True)
 
 
 def identity() -> List[Any]:
@@ -93,9 +95,12 @@ def identity() -> List[Any]:
 def private_dir(runner: Runner, name: str) -> Path:
     s = runner.settings
     path = s.data_dir / name
-    if not path.exists():
+    if not path.exists() and not path.is_symlink():
         path.mkdir(mode=0o700)
         if not chown_to_service_user(path, s.service_user):
+            # Only undo our own empty mkdir. Do not trust a root-owned
+            # mount on the next attempt.
+            path.rmdir()
             raise CtlError(f"could not provision {name}")
     if path.is_symlink() or not path.is_dir() or path.stat().st_mode & 0o007:
         raise CtlError(f"expected private {name} directory")
@@ -116,10 +121,17 @@ def effective(s: Settings) -> str:
 
 
 def helper(
-    runner: Runner, state: Dict[str, Any], verb: str, args: Optional[List[str]] = None
+    runner: Runner,
+    state: Dict[str, Any],
+    verb: str,
+    args: Optional[List[str]] = None,
+    *,
+    report_password: str = "",
 ) -> None:
     s = runner.settings
     request: Dict[str, Any] = {"verb": verb, "args": args or []}
+    if verb == "reporting":
+        request["report_password"] = report_password
     cmd = [
         "run",
         "--rm",
@@ -194,16 +206,29 @@ def wait_database(runner: Runner, timeout: float = 300) -> None:
     # the root hash just before stopping it. Even a successful socket query
     # at that point can race shutdown. Wait for the final loopback listener.
     deadline = time.monotonic() + timeout
-    while runner.podman_user(
-        ["exec", runner.settings.app_pod + "-db", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/3306"],
-        quiet=True,
-    ).returncode:
-        if time.monotonic() >= deadline:
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             raise CtlError("MariaDB did not open its loopback listener")
-        time.sleep(2)
-    ready, _ = dbops.wait_db_accepting(
-        runner, secrets.need_db_password(runner), max(0, deadline - time.monotonic())
-    )
+        probe = runner.podman_user(
+            [
+                "exec",
+                runner.settings.app_pod + "-db",
+                "bash",
+                "-c",
+                "exec 3<>/dev/tcp/127.0.0.1/3306",
+            ],
+            quiet=True,
+            timeout=min(10, remaining),
+        )
+        if not probe.returncode:
+            break
+        time.sleep(max(0, min(2, deadline - time.monotonic())))
+    password = secrets.need_db_password(runner)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise CtlError("MariaDB connection deadline expired")
+    ready, _ = dbops.wait_db_accepting(runner, password, remaining)
     if not ready:
         raise CtlError("MariaDB did not accept the root connection")
 
@@ -231,7 +256,11 @@ def snapshot(runner: Runner) -> str:
         stamp = s.emr_home / "backup" / f".last-{mode}-ok"
         before = stamp.stat().st_mtime_ns if stamp.exists() else -1
         if (
-            backup.cmd_backup(runner, [mode])
+            (
+                backup.cmd_backup(runner, [mode], require_source=True)
+                if mode == "verify"
+                else backup.cmd_backup(runner, [mode])
+            )
             or not stamp.exists()
             or stamp.stat().st_mtime_ns <= before
         ):
@@ -269,11 +298,71 @@ def before_edge(runner: Runner) -> None:
     testing.unlink()
 
 
+@contextmanager
+def edge_start(runner: Runner) -> Iterator[None]:
+    """Only the explicit, clinically tested WAF start may precede commit."""
+    s = runner.settings
+    if not location(s, "pending.json").exists():
+        before_edge(runner)
+        yield
+        return
+    if not location(s, "testing").exists():
+        raise CtlError("release has not reached the clinical checks")
+    before_edge(runner)
+    permit = s.run_secrets_dir / "start-waf"
+    try:
+        atomic_write(permit, "", 0o644)
+        yield
+    finally:
+        permit.unlink(missing_ok=True)
+
+
 def verify_identity(s: Settings, state: Dict[str, Any]) -> None:
     if state["province"] != release.province(s) or state["database"] != dbops.require_db_identifier(
         s
     ):
         raise CtlError("release province/database mismatch. Refusing to change clinical identity")
+
+
+def begin_restore(runner: Runner, snapshot_id: str) -> bool:
+    """Invalidate acceptance before the first live write, including a failed load."""
+    s = runner.settings
+    current = location(s, "release.json")
+    pending = location(s, "pending.json")
+    if not current.is_file() and not pending.is_file():
+        return False
+    if current.is_file():
+        target = load(current)
+        # The pre-upgrade snapshot recorded on a committed release belongs
+        # to its predecessor. A pending upgrade's snapshot belongs to current.
+        if target.get("snapshot") == snapshot_id and location(s, "previous.json").is_file():
+            target = load(location(s, "previous.json"))
+    else:
+        target = load(pending)
+    verify_identity(s, target)
+    record = {key: target[key] for key in ("images", "release", "schema", "province", "database")}
+    record.update(
+        controller=release.manifest()["release"],
+        action="restore",
+        args=[],
+        existing=True,
+        phase="restoring",
+        demo=False,
+    )
+    save(pending, record)
+    save(location(s, "maintenance"), record)
+    location(s, "testing").unlink(missing_ok=True)
+    stop(runner, s.waf_pod, s.waf_pod)
+    return True
+
+
+def complete_restore(s: Settings) -> None:
+    pending = location(s, "pending.json")
+    record = load(pending)
+    if record["action"] != "restore" or record["phase"] != "restoring":
+        raise CtlError("restore checkpoint changed. Keep the release offline")
+    record["phase"] = "restored"
+    save(pending, record)
 
 
 def cutover(runner: Runner, verb: str, args: List[str]) -> int:
@@ -288,17 +377,27 @@ def cutover(runner: Runner, verb: str, args: List[str]) -> int:
     if verb in ("db-baseline", "import-o19", "cds-import") and pending.exists():
         state = load(pending)
         verify_identity(s, state)
-        if state["phase"] != "candidate" or state["action"] not in (
+        if (
+            state["phase"] != "candidate"
+            and not (verb == "db-baseline" and state["phase"] == "stamping")
+        ) or state["action"] not in (
             ("upgrade", "db-baseline") if verb == "db-baseline" else (verb,)
         ):
             raise CtlError("another release action is pending")
-        state.update(action=verb, args=args if verb == "db-baseline" else [])
+        state.update(action=verb, args=args if verb == "db-baseline" else [], phase="candidate")
     elif verb == "finish-install":
-        state = load(pending)
+        # Also recover the first marker left by older controllers.
+        state = load(pending if pending.exists() or not maintenance.exists() else maintenance)
+        if state["phase"] == "restoring":
+            raise CtlError("restore incomplete. Re-run backup restore before finish-install")
+        if state["phase"] == "stamping":
+            raise CtlError(
+                "baseline stamp interrupted. Inspect db-info before retrying db-baseline"
+            )
         if state["action"] in ("import-o19", "cds-import") and state["phase"] == "candidate":
             raise CtlError("inspect the import ledger and explicitly resume the import")
         verify_identity(s, state)
-        if state["release"] != release.manifest()["release"]:
+        if state.get("controller", state["release"]) != release.manifest()["release"]:
             raise CtlError("resume with the release used to start the operation")
         verb, args = state["action"], state["args"]
     else:
@@ -311,6 +410,7 @@ def cutover(runner: Runner, verb: str, args: List[str]) -> int:
         if verb not in ("install", "upgrade", "db-baseline") and not current.exists():
             raise CtlError("adopt this installation with upgrade first")
         state = {
+            "controller": release.manifest()["release"],
             "release": release.manifest()["release"],
             "schema": release.manifest()["schema"],
             "province": release.province(s),
@@ -337,6 +437,28 @@ def cutover(runner: Runner, verb: str, args: List[str]) -> int:
             state.update(
                 images=active["images"], release=active["release"], schema=active["schema"]
             )
+    if state["phase"] not in ("candidate", "stamped", "restored", "validated"):
+        raise CtlError("unrecognized release phase. Inspect release-status")
+    if verb == "rollback":
+        active = load(current)
+        # A crash during the final metadata swap may have already committed
+        # the target. Its predecessor is still recorded in the pending file.
+        previous = (
+            active
+            if "replaced" in state and active["images"] == state["images"]
+            else load(location(s, "previous.json"))
+        )
+        verify_identity(s, previous)
+        if (
+            state["images"] != previous["images"]
+            or state["release"] != previous["release"]
+            or not state.get("schema")
+            or state["schema"] != previous.get("schema")
+            or state["schema"] != active.get("schema")
+        ):
+            raise CtlError("rollback target or schema changed. Restore the matching backup")
+    if verb in ("install", "upgrade", "db-baseline") and state["phase"] != "validated":
+        release.config_diff(s)
     release.check_images(runner, state["images"])
     validate.validate_instance(runner)
     lifecycle2.validate_rendered(runner)
@@ -351,17 +473,26 @@ def cutover(runner: Runner, verb: str, args: List[str]) -> int:
     lifecycle2.require_alert_channel(runner)
     lifecycle2.require_heartbeat(runner)
     lifecycle2.require_dr_posture(runner)
-    save(maintenance, state)
+    # The durable resume record must exist before any fence is raised.
     save(pending, state)
+    save(maintenance, state)
     database(runner)
     if verb not in ("db-baseline", "import-o19"):
         helper(runner, state, "preflight")
-    if state["existing"] and "snapshot" not in state:
+    if state["existing"] and "snapshot" not in state and verb != "restore":
         state["snapshot"] = snapshot(runner)
         save(pending, state)
-    if state["phase"] == "candidate":
-        if verb == "db-baseline":
+    if state["phase"] in ("candidate", "stamped"):
+        if verb == "db-baseline" and state["phase"] != "stamped":
+            if args == ["--stamp-only"]:
+                state["phase"] = "stamping"
+                save(pending, state)
             helper(runner, state, verb, args)
+            if args == ["--stamp-only"]:
+                state.update(phase="stamped", args=[])
+                save(pending, state)
+                log("Baseline stamped. Review db-info and run finish-install to migrate")
+                return 0
         if verb in ("install", "upgrade", "db-baseline"):
             release.config_diff(s, apply=True)
             if not dbops.provision_db_accounts(runner):
@@ -372,10 +503,12 @@ def cutover(runner: Runner, verb: str, args: List[str]) -> int:
             helper(runner, state, "settings")
         elif verb != "rollback":
             helper(runner, state, verb.removeprefix("db-"), args)
-        helper(runner, state, "validate")
-        state["phase"] = "validated"
-        save(pending, state)
-    if verb in ("install", "upgrade", "db-baseline", "rollback"):
+    # Startup retries must prove the live database still matches. Never
+    # re-run an import merely because its clinical probes were interrupted.
+    helper(runner, state, "validate")
+    state["phase"] = "validated"
+    save(pending, state)
+    if verb in ("install", "upgrade", "db-baseline", "rollback", "restore"):
         edge.install_policy(runner, state["images"])
     stop(runner, s.app_pod, s.instance)
     podspec.render(s, state["images"])
@@ -384,17 +517,22 @@ def cutover(runner: Runner, verb: str, args: List[str]) -> int:
     try:
         if lifecycle2.cmd_play(runner, []):
             raise CtlError("release readiness failed")
+        if current.exists() and load(current)["images"] != state["images"]:
+            state["replaced"] = load(current)
+            save(pending, state)
+        replaced = state.pop("replaced", None)
+        state.update(phase="ready", demo=False)
+        state.pop("args", None)
+        save(current, state)
+        if replaced:
+            save(location(s, "previous.json"), replaced)
+        pending.unlink()
     except BaseException:
-        save(maintenance, state)
-        stop(runner, s.waf_pod, s.waf_pod)
+        try:
+            save(maintenance, load(pending))
+        finally:
+            stop(runner, s.waf_pod, s.waf_pod)
         raise
-    if current.exists() and load(current)["images"] != state["images"]:
-        save(location(s, "previous.json"), load(current))
-    state["phase"] = "ready"
-    state.pop("args", None)
-    state["demo"] = False
-    save(current, state)
-    pending.unlink()
     log(
         f"Release validated for {state['province'].upper()}. "
         f"Check {s.data_dir}/release-state/bootstrap/initial-admin.txt on first install"

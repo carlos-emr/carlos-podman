@@ -165,3 +165,31 @@ class TestCertSelfIssuedAnchoring:
         r = mk_runner()
         self._wire(r, "CN = anything, O = x", "CN = anything, O = x")
         assert _cert_is_self_issued_for(r, Path("/c"), "") is False
+
+
+@pytest.mark.parametrize("host,flag", [
+    ("192.0.2.1", "-verify_ip"), ("2001:db8::1", "-verify_ip"),
+    ("emr.example.ca", "-verify_hostname"),
+])
+def test_verify_certificate_address_type(mk_runner, tmp_path, host, flag):
+    from carlos_ctl.edge import check_pair
+
+    runner = mk_runner(f"SERVER_NAME={host}\n")
+    runner.script("openssl", "x509", "-pubkey", out="same")
+    runner.script("openssl", "pkey", "-pubout", out="same")
+    check_pair(runner, tmp_path / "cert", tmp_path / "key")
+    assert runner.called_with(flag, host)
+
+
+@pytest.mark.parametrize("enabled", ["1", "0"])
+def test_manual_tls_reload_without_systemd(mk_runner, monkeypatch, enabled):
+    from carlos_ctl.tlsops import _restart_cert_consumers
+
+    runner = mk_runner(f"OBS_ENABLED={enabled}\n")
+    monkeypatch.setattr(runner, "systemd_running", lambda: False)
+    s = runner.settings
+    for path in (s.rendered_waf_yaml, s.rendered_obs_yaml, s.emr_home / "container/.deployed"):
+        path.touch()
+    assert _restart_cert_consumers(runner) == []
+    assert runner.called_with("kube", "play", "--replace", "--network", s.edge_net_name)
+    assert runner.called_with(str(s.rendered_obs_yaml)) == (enabled == "1")
