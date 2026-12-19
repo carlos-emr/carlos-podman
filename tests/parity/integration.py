@@ -106,6 +106,28 @@ def fixture(runner, options):
     return credential
 
 
+def restore_drill(runner, state):
+    """Exercise the upgrade gate with a disposable encrypted local repository."""
+    s = runner.settings
+    doc = s.document_store / "carlos/document/restore-fixture.txt"
+    doc.parent.mkdir(exist_ok=True, parents=True)
+    doc.write_text("test document for the restore drill")
+    env = s.conf_dir / "restic/restic.env"
+    env.write_text(
+        f"RESTIC_REPOSITORY={s.emr_home}/backup/test-repository\n"
+        f"RESTIC_PASSWORD={secrets.token_hex(24)}\n"
+    )
+    env.chmod(0o600)
+    for file in (doc, doc.parent, doc.parent.parent, env):
+        shutil.chown(file, s.service_user, pwd.getpwnam(s.service_user).pw_gid)
+    with install.release_lock(s, "upgrade", []):
+        pending = install.location(s, "pending.json")
+        install.save(pending, dict(state, action="upgrade", existing=True))
+        install.snapshot(runner)
+        pending.unlink()
+    print("Full restic backup and restore drill passed", flush=True)
+
+
 def run(runner, options):
     s = runner.settings
     pod = runner.podman_user
@@ -168,6 +190,8 @@ def run(runner, options):
             raise CtlError("database users failed")
         install.helper(runner, state, "migrate")
         compare()
+        if options.suite in ("all", "restore"):
+            restore_drill(runner, state)
         if options.suite in ("all", "upgrade"):
             key = s.data_dir / "release-state/bootstrap/initial-admin.txt"
             before = key.read_bytes()
@@ -258,6 +282,7 @@ if __name__ == "__main__":
     parser.add_argument("--user", default=os.environ.get("SUDO_USER"))
     parser.add_argument("--prefix")
     parser.add_argument("--db-image")
+    parser.add_argument("--restic-image")
     parser.add_argument("--services", action="store_true")
     parser.add_argument("--service-prefix")
     opts = parser.parse_args()
@@ -271,6 +296,8 @@ if __name__ == "__main__":
                 "SERVICE_USER": opts.user,
                 "CARLOS_PROVINCE": opts.province,
                 "CARLOS_DB_ROOT_PASSWORD": secrets.token_hex(32),
+                **({"DB_IMAGE": opts.db_image} if opts.db_image else {}),
+                **({"RESTIC_IMAGE": opts.restic_image} if opts.restic_image else {}),
             }
         )
         run(Runner(settings), opts)

@@ -952,3 +952,48 @@ class TestBinlogRuntimeLatch:
         assert backup_mod._full_backup(ctx) is False
         flat = [" ".join(c) for c in r.calls]
         assert not any("mariadb-dump" in c for c in flat), flat
+
+
+def test_streamed_restore_and_listing_use_service_accessible_cwd(
+    mk_runner, tmp_path, monkeypatch
+):
+    """The two streaming subprocesses bypass Runner.run and its cwd guard."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from carlos_ctl import backup
+
+    runner = mk_runner()
+    proc = MagicMock()
+    proc.stdout = iter(["/backup/CarlosDocument/carlos/document/test.txt\n"])
+    proc.wait.return_value = 0
+    popen = MagicMock(return_value=proc)
+    monkeypatch.setattr(backup.subprocess, "Popen", popen)
+    ctx = SimpleNamespace(
+        runner=runner, s=runner.settings, snapshot_host="fixture", env_file=tmp_path / "env",
+        repo_env=[], cache_dir=tmp_path, binlog_dir=tmp_path, repo_mount=[], restic_image="restic",
+    )
+    assert backup._snapshot_listing_count(ctx, "docs", "/backup/CarlosDocument/") == 1
+    dump = tmp_path / "dump.sql"
+    dump.write_text("SELECT 1;\n")
+    assert backup._pipe_filtered_dump(runner, dump, ["exec", "db", "mariadb"], {})
+    assert [call.kwargs["cwd"] for call in popen.call_args_list] == ["/", "/"]
+
+
+@pytest.mark.parametrize("page_size,strict", [(16384, 1), (32768, 0)])
+def test_restore_drill_matches_source_row_limits(mk_runner, page_size, strict):
+    from carlos_ctl.backup import _drill_innodb_options
+
+    runner = mk_runner()
+    _write_restic_env(runner, "RESTIC_PASSWORD=pw\nRESTIC_REPOSITORY=s3:bucket/repo\n")
+    ctx = BackupContext(runner)
+    try:
+        query = "SELECT @@global.innodb_page_size, @@global.innodb_strict_mode"
+        runner.script(query, out=f"{page_size}\t{strict}\n")
+        assert _drill_innodb_options(ctx) == [
+            f"--innodb-page-size={page_size}", f"--innodb-strict-mode={strict}"
+        ]
+        runner.script(query, out="32768\t0 --extra-option\n")
+        assert _drill_innodb_options(ctx) == []
+    finally:
+        ctx.close()

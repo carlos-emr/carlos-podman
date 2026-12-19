@@ -1354,6 +1354,8 @@ def _pipe_filtered_dump(runner: Runner, dump_path: Path, podman_args: List[str],
     # the schema markers the filter keys on are plain ASCII either way.
     proc = subprocess.Popen(  # noqa: S603
         runner.podman_user_argv(podman_args),
+        # Match Runner.run's root-to-service-user boundary even from /root.
+        cwd="/",
         stdin=subprocess.PIPE, text=True, encoding="utf-8",
         errors="surrogateescape", env=full_env,
     )
@@ -1492,7 +1494,8 @@ def _snapshot_listing_count(ctx: BackupContext, tag: str, needle: str) -> int:
             ctx.restic_image,
             "ls", "latest", "--host", ctx.snapshot_host, "--tag", tag,
         ]),
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        # The service user may not be able to enter the operator's cwd.
+        cwd="/", stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
     )
     count = 0
     assert proc.stdout is not None  # noqa: S101 — Popen(stdout=PIPE) guarantees it
@@ -1519,6 +1522,21 @@ def _forget_own_tag(ctx: BackupContext, tag: str, keep: List[str]) -> None:
     ).returncode != 0:
         warn(f"restic forget --tag {tag} failed in the {tag} run — retention for this "
              f"tier rides on the nightly full (which hard-fails if it stays broken)")
+
+
+def _drill_innodb_options(ctx: BackupContext) -> List[str]:
+    """Restore wide provincial tables using the source server's row limits."""
+    probe = ctx.db_exec(
+        ["mariadb", f"-u{ctx.db_user}", "-BN", "-e",
+         "SELECT @@global.innodb_page_size, @@global.innodb_strict_mode"],
+        capture=True, quiet=True,
+    )
+    match = re.fullmatch(r"(4096|8192|16384|32768|65536)\s+([01])", (probe.stdout or "").strip())
+    if probe.returncode or not match:
+        # Keep standalone verification usable even when the source is offline.
+        warn("restore drill: live InnoDB settings unavailable, using image defaults")
+        return []
+    return [f"--innodb-page-size={match[1]}", f"--innodb-strict-mode={match[2]}"]
 
 
 def _verify_restore(ctx: BackupContext) -> bool:
@@ -1635,7 +1653,7 @@ def _verify_restore(ctx: BackupContext) -> bool:
              # ceiling (1G, sized for --hex-blob doubling) or a large INSERT
              # the LIVE server accepts would fail only here (false drill
              # failure).
-             "--max-allowed-packet=1G"],
+             "--max-allowed-packet=1G", *_drill_innodb_options(ctx)],
             env={"MARIADB_ROOT_PASSWORD": rootpw}, quiet=True,
         )
         if cp.returncode != 0:

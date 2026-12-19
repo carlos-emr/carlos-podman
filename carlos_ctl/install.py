@@ -224,6 +224,10 @@ def snapshot(runner: Runner) -> str:
     """A boot-grace skip returns zero. Require fresh stamps AND a real snapshot."""
     s = runner.settings
     for mode in ("full", "verify"):
+        # The drill restores from the separate docs tier. Capture it during
+        # the same maintenance window, even before the first hourly timer.
+        if mode == "verify" and backup.cmd_backup(runner, ["docs"]):
+            raise CtlError("document backup failed. No migration was attempted")
         stamp = s.emr_home / "backup" / f".last-{mode}-ok"
         before = stamp.stat().st_mtime_ns if stamp.exists() else -1
         if (

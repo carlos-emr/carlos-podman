@@ -95,7 +95,12 @@ For a pre-Flyway database run `db-baseline --dry-run` while MariaDB is
 accessible. Review the package adoption report on a copy before explicit
 `db-baseline`. An unknown database, opposite province, stale backup stamp
 or failed restore drill blocks automatic migration. Schema updates require a
-fresh full backup and a successful restore drill. Outside maintenance, the
+fresh full backup, a document snapshot and a successful restore drill.
+The scratch database uses the live InnoDB page size and strict mode so
+wide BC forms can be restored on the same terms as the source database.
+The existing `formRourke2009` exception still applies. That table exceeds
+the InnoDB column limit and only has dump-time consistency.
+Outside maintenance, the
 backup timers retain their existing schedule and repository locking.
 
 Use `release-status` to identify the candidate, recovery snapshot and
@@ -154,9 +159,11 @@ sudo python3 tests/parity/integration.py bc --services
 ```
 
 The harness creates an isolated database, replays the role-generated
-application pod, checks repeat provisioning against a site marker, restores
-two tables into a scratch schema, and probes CARLOS, DrugRef and the PDF
-renderer. The optional `--services` flag adds the role's WAF, database
+application pod and checks repeat provisioning against a site marker. The
+full and restore suites use a disposable local restic repository, restore a
+document and the full database dump, replay binlogs on a scratch server and
+compare checksums on two separately restored tables. The application checks
+cover CARLOS, DrugRef and the PDF renderer. The optional `--services` flag adds the role's WAF, database
 exporter, vmagent, VictoriaMetrics and Caddy to the isolated test pod. It
 checks HTTPS login through the WAF, a challenge for anonymous access and an
 authenticated query for live MariaDB metrics. The fixture publishes no host
