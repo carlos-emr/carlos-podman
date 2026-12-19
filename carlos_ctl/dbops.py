@@ -284,7 +284,17 @@ def provision_db_accounts(runner: Runner) -> bool:
             f"could not chown {s.exporter_mycnf_file} to the exporter uid inside the userns "
             f"— mysqld metrics may be missing until 'carlos-ctl play'"
         )
-    # All four stores rewritten — the set is consistent again.
+    # A release install gets its grants from the WAR in the helper. Keep this
+    # rotation within the existing incomplete marker and the same reseal.
+    from . import install
+
+    active = install.location(s, "release.json")
+    if active.is_file() and not install.location(s, "pending.json").exists():
+        state = install.load(active)
+        install.verify_identity(s, state)
+        set_kv(s.properties_file, "db_reporting_password", pysecrets.token_hex(32))
+        install.helper(runner, state, "reporting")
+    # All credential stores rewritten — the set is consistent again.
     with contextlib.suppress(OSError):
         incomplete.unlink()
     log("Rewrote carlos.properties, drugref2.properties, backup-db.env, and exporter.my.cnf")

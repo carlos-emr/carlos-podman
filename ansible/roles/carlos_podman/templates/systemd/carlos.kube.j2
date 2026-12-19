@@ -14,6 +14,7 @@
 # a user unit cannot trigger a system template — the 15-min monitor sweep's
 # systemctl --user is-active check covers pod-unit failure instead.
 [Unit]
+ConditionPathExists=!{{ carlos_emr_home }}/container/guard/maintenance
 Description=CARLOS EMR app pod (CARLOS, DrugRef, MariaDB, metrics)
 # network-online.target rarely exists in a `systemd --user` manager; when it
 # is absent these two lines are inert (missing Wants=/After= are ignored). A

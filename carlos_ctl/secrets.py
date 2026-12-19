@@ -786,7 +786,9 @@ def cmd_secrets_render(runner: Runner) -> int:
         # partial bundle still renders whatever it does have).
         c_pass = extract("carlos", "db_password")
         if c_pass:
+            report = extract("carlos", "db_reporting_password")
             fragment("carlos-db.properties", {
+                **({"db_reporting_password": report} if report else {}),
                 "db_username": extract("carlos", "db_username"),
                 "db_password": c_pass,
             })
@@ -1205,6 +1207,10 @@ def cmd_seal(runner: Runner) -> int:
         if not props.is_file():
             continue
         lines = props.read_text().splitlines()
+        report = first_match(lines, "db_reporting_password")
+        if section == "carlos" and report and report != "__SEALED__":
+            bundle_set(runner, section, "db_reporting_password", properties_unescape_value(report))
+            set_kv(props, "db_reporting_password", "__SEALED__")
         if any(line.startswith("db_password=__SEALED__") for line in lines):
             continue
         u = first_match(lines, user_key) or ""

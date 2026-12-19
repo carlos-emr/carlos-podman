@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 CARLOS Contributors
+# Build with the staged release directory as context. No postinst or host services.
+FROM docker.io/library/ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS ubuntu
+FROM ubuntu AS payload
+COPY *.deb SHA256SUMS /packages/
+RUN cd /packages && sha256sum --strict -c SHA256SUMS && \
+    for p in *.deb; do dpkg-deb -x "$p" /extract; done && \
+    test -s /extract/usr/share/carlos-emr/lib/carlos-flyway-runner.jar && \
+    test -s /extract/usr/share/carlos-emr/webapp/carlos/WEB-INF/tomcat-web.xml && \
+    test -s /extract/usr/share/carlos-emr/schema/drugref/development-drugref.sql && \
+    test -s /extract/usr/lib/carlos-ctl/carlos_ctl/o19host.py
+
+FROM docker.io/library/tomcat:11.0-jdk25-temurin@sha256:a557ebf641d4b4cd52bcbe2eab0428e4fbb32906f1e9141a94e6d5ee93ffbdab AS tomcat
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      tini mariadb-client-core fontconfig fonts-dejavu-core libharfbuzz0b libfreetype6 curl && \
+    rm -rf /var/lib/apt/lists/* webapps/* && mkdir -p conf/Catalina/localhost
+COPY --chmod=0644 manifest.json /opt/carlos-release.json
+ENTRYPOINT ["/usr/bin/tini","--"]
+CMD ["catalina.sh","run"]
+
+FROM tomcat AS carlos
+COPY --from=payload /extract/usr/share/carlos-emr/webapp/carlos/ webapps/carlos/
+COPY --from=payload /extract/usr/share/carlos-emr/lib/carlos-configuration-preflight.jar /opt/
+COPY --from=payload /extract/usr/share/carlos-emr/document-skeleton/ /opt/documents/
+COPY --chmod=0644 conf/tomcat/server.xml conf/tomcat/context.xml conf/
+RUN groupadd -g 10001 carlos && useradd -m -u 10001 -g 10001 carlos && \
+    mkdir -p webapps/ROOT && printf '<%%@ page session="false" %%><%% response.sendRedirect("/carlos/"); %%>\n' >webapps/ROOT/index.jsp
+USER 10001
+
+FROM tomcat AS drugref
+COPY --from=payload /extract/usr/share/carlos-emr/webapp/drugref2/ webapps/drugref2/
+COPY --chmod=0644 conf/drugref/server.xml conf/
+COPY --chmod=0644 conf/drugref/drugref2-context.xml conf/Catalina/localhost/drugref2.xml
+RUN groupadd -g 10001 drugref && useradd -m -u 10001 -g 10001 drugref && \
+    ln -s /run/drugref-config/drugref2.properties /home/drugref/drugref2.properties
+USER 10001
+
+FROM ubuntu AS renderer
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    tini curl libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 libcairo2 \
+    libcups2t64 libdbus-1-3 libexpat1 libgbm1 libglib2.0-0t64 libnspr4 libnss3 \
+    libpango-1.0-0 libudev1 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6 \
+    libxfixes3 libxkbcommon0 libxrandr2 fontconfig fonts-dejavu-core && \
+    rm -rf /var/lib/apt/lists/* && useradd -u 10013 -M render
+COPY --from=payload /extract/usr/lib/carlos-emr/chromium/ /opt/chromium/
+RUN ln -s /opt/chromium/chrome /usr/bin/chromium && /opt/chromium/chromedriver --version && chromium --version
+COPY --chmod=0644 manifest.json /opt/carlos-release.json
+COPY --chmod=0644 render.sh /opt/
+ENV HOME=/scratch TMPDIR=/scratch
+USER 10013
+ENTRYPOINT ["tini","--","sh","/opt/render.sh"]
+
+FROM ubuntu AS provisioner
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    python3 python3-bcrypt mariadb-client openjdk-25-jre-headless libtomcat11-java \
+    openssl ca-certificates util-linux jq tzdata procps gzip xz-utils && \
+    rm -rf /var/lib/apt/lists/* && groupadd -g 10001 carlos && useradd -m -u 10001 -g 10001 carlos && \
+    mkdir -p /etc/carlos-emr /var/lib/carlos-emr /run/mysqld /usr/share/tomcat11/lib
+RUN ln -s /usr/share/java/tomcat11-*.jar /usr/share/tomcat11/lib/
+COPY --from=payload /extract/etc/carlos-emr/modsecurity/ /opt/clinical/
+COPY --from=payload /extract/usr/lib/carlos-emr/carlos-emr-o19-guard /usr/lib/carlos-emr/
+COPY --from=payload /extract/usr/lib/carlos-ctl/ /usr/lib/carlos-ctl/
+COPY --from=payload /extract/usr/share/carlos-emr/ /usr/share/carlos-emr/
+COPY --chmod=0644 manifest.json /opt/carlos-release.json
+COPY provision.py /opt/
+ENV PYTHONDONTWRITEBYTECODE=1
+ENTRYPOINT ["python3","-I","/opt/provision.py"]

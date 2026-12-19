@@ -602,7 +602,30 @@ ansible-playbook -i ansible/inventory ansible/site.yml --ask-become-pass
 
 The role installs `carlos-ctl` on the target and creates the selected instance.
 Log in to the target host before running the remaining commands. The examples
-below use the default `$EMR_HOME`:
+below use the default `$EMR_HOME`.
+
+**Use the managed installer on a fresh amd64 host.** After provisioning
+with Ansible, review the [ON and BC release procedure](docs/managed-release.md).
+The following commands install the pinned package payloads in the application
+pod, migrate the database and validate DrugRef and PDF rendering before the
+WAF starts.
+
+~~~bash
+sudo EMR_HOME=/usr/local/emr carlos-ctl install --plan
+sudo EMR_HOME=/usr/local/emr carlos-ctl install
+sudo EMR_HOME=/usr/local/emr carlos-ctl check
+~~~
+
+Retrieve the one-time administrator handoff privately from
+`$EMR_HOME/data/release-state/bootstrap/initial-admin.txt`. Use `upgrade`
+for existing databases and review the separate pre-Flyway adoption steps
+first. Skip the manual image and SQL instructions below for managed releases.
+
+Continue with [deployment checks](#complete-the-standard-deployment).
+
+<details>
+<summary>Optional manual installation with source, WAR or prebuilt images</summary>
+
 
 ```bash
 sudo EMR_HOME=/usr/local/emr carlos-ctl build
@@ -666,12 +689,14 @@ sudo EMR_HOME=/usr/local/emr carlos-ctl db-migrate \
 Create and load `drugref2` using the procedure in the project guide's
 [DrugRef section](README.md#drugref), including its required InnoDB conversion.
 
+</details>
+
 ### Complete the standard deployment
 
-After both schemas are ready, run the deployment and validation again:
+After both schemas are ready, run the health, alert and recovery checks. The manual path also needs a second `play`.
 
 ```bash
-sudo EMR_HOME=/usr/local/emr carlos-ctl play
+# Only for manual installations, first run sudo EMR_HOME=/usr/local/emr carlos-ctl play
 sudo EMR_HOME=/usr/local/emr carlos-ctl check
 sudo EMR_HOME=/usr/local/emr carlos-ctl alert-test
 sudo EMR_HOME=/usr/local/emr carlos-ctl backup full

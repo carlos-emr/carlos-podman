@@ -38,7 +38,7 @@ spec:
   # masking it; the monitor's 15-min per-container sweep is the detector.
   restartPolicy: OnFailure
   initContainers:
-    # Stage the TLS cert+key into a tmpfs emptyDir the waf container can read.
+    # Stage the TLS cert+key into a shared /run directory the waf container can read.
     # The host certs dir is 0700 (owned by the service user under the rootless
     # engine), so its OWN mode applies inside a container and the unprivileged
     # `nginx` user cannot traverse a direct bind mount — copy the PEMs out
@@ -58,7 +58,7 @@ spec:
       # chmod BEFORE chown (same rule as tls-init in the app pod): with
       # drop ALL + add CHOWN, a root chmod on a file already chowned away
       # EPERMs (no CAP_FOWNER) and set -e would kill the init.
-      command: ["bash", "-c", "set -e; umask 022; cp /certs-src/fullchain.pem /certs-src/privkey.pem /certs-out/; chmod 0644 /certs-out/fullchain.pem; u=\"$(id -u nginx 2>/dev/null || id -u www-data 2>/dev/null || true)\"; if [ -n \"$u\" ]; then chmod 0640 /certs-out/privkey.pem; chown \"$u:$u\" /certs-out/privkey.pem; else echo 'waf-init: no nginx/www-data user in this image — staging the key 0644 (readable only inside this pod-private tmpfs)' >&2; chmod 0644 /certs-out/privkey.pem; fi"]
+      command: ["bash", "-c", "set -e; umask 022; rm -f /certs-out/fullchain.pem /certs-out/privkey.pem; cp /certs-src/fullchain.pem /certs-src/privkey.pem /certs-out/; chmod 0644 /certs-out/fullchain.pem; u=\"$(id -u nginx 2>/dev/null || id -u www-data 2>/dev/null || true)\"; if [ -n \"$u\" ]; then chmod 0640 /certs-out/privkey.pem; chown \"$u:$u\" /certs-out/privkey.pem; else echo 'waf-init: no nginx/www-data user in this image — staging the key 0644 (readable only inside this pod-private tmpfs)' >&2; chmod 0644 /certs-out/privkey.pem; fi"]
       securityContext:
         runAsUser: 0
         allowPrivilegeEscalation: false
@@ -114,7 +114,7 @@ spec:
       # runAsUser/runAsNonRoot — named-user verification is unreliable and a
       # wrong pin would break the image's own chowned dirs; `carlos-ctl
       # check` asserts no root process at runtime instead. The TLS cert+key
-      # are read from the waf-certs-runtime tmpfs emptyDir that waf-init
+      # are read from the waf-certs-runtime shared /run directory that waf-init
       # stages them into at 0644 (see initContainers above).
       securityContext:
         allowPrivilegeEscalation: false
@@ -346,6 +346,14 @@ spec:
         # runs before every CRS rule and RESPONSE-999 (SecRuleUpdateTarget*)
         # after all of them are defined.
         - name: waf-conf
+          mountPath: /opt/owasp-crs/rules/REQUEST-900-CARLOS-CLINICAL.conf
+          subPath: REQUEST-900-CARLOS-CLINICAL.conf
+          readOnly: true
+        - name: waf-conf
+          mountPath: /opt/owasp-crs/rules/RESPONSE-999-CARLOS-CLINICAL.conf
+          subPath: RESPONSE-999-CARLOS-CLINICAL.conf
+          readOnly: true
+        - name: waf-conf
           mountPath: /opt/owasp-crs/rules/REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf
           subPath: REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf
           readOnly: true
@@ -385,12 +393,13 @@ spec:
         path: {{ carlos_emr_home }}/container/conf/waf
         type: Directory
     # Source of the TLS PEMs (0700 dir); read only by waf-init, which stages
-    # them into the runtime emptyDir below.
+    # them into the runtime directory below.
     - name: waf-certs
       hostPath:
         path: {{ carlos_emr_home }}/container/conf/waf/certs
         type: Directory
     # Staged cert+key (tmpfs) the waf container reads — waf-init populates it.
     - name: waf-certs-runtime
-      emptyDir:
-        medium: Memory
+      hostPath:
+        path: {{ carlos_run_secrets_dir }}/runtime/waf-certs-runtime
+        type: DirectoryOrCreate

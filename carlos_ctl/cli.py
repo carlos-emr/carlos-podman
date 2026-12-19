@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 CARLOS Contributors
 """Verb dispatch. Grouped by lifecycle; each verb states its scope (HOST-wide
-vs THIS instance) and whether it can touch data. NO verb writes to
-$EMR_HOME/data except the explicit db import paths (`db <file`), and
+vs THIS instance) and whether it can touch data. Release provisioning and database
+operations change clinical state.
+
 `uninstall` always preserves data.
 
 Provisioning (host prep, instance bootstrap, config rendering, drift) is the
@@ -24,6 +25,21 @@ from .util import CtlError
 
 USAGE = """\
 carlos-ctl — CARLOS EMR pod runtime (app, obs, waf) under rootless podman
+
+MANAGED RELEASE (verified Debian payloads, rootless Podman):
+  install [--plan | --demo]  fresh ON/BC deployment. Demo data is opt-in
+  upgrade [--plan]      snapshot, restore drill, migrate and promote candidates
+  finish-install        resume an interrupted installation or upgrade
+  release-status        candidate, active and previous releases
+  config diff           report changes by key only
+  clinical-check        real DrugRef lookup and sandboxed PDF print
+  cert status|selfsigned|manual|acme    use the TLS mode set by Ansible
+  waf status|tail [lines]|reload|detect-only|blocking
+  db-info | db-validate | db-migrate | db-repair | db-apply-settings
+  db-baseline [--dry-run | --stamp-only]   explicitly adopt a pre-Flyway database
+  bootstrap-admin | demo-data
+  cds-import | cds-export | o19-preflight | import-o19 (experimental)
+                        packaged command options, exchange files in /exchange
 
 APP LIFECYCLE (images + pod processes only — never db/documents/backups):
   build [--use-cache]   build the CARLOS and DrugRef images. The default
@@ -88,7 +104,7 @@ playbook); environment variables provide defaults for anything unset there.
 # first — the #1 footgun on a multi-instance host is mutating the wrong one.
 _MUTATING = {
     "build", "rebuild", "play", "rollback", "down", "enable", "cert-renew",
-    "db-backup", "db-migrate", "db-users", "seal", "rotate", "uninstall",
+    "cert", "waf", "db-backup", "db-migrate", "db-users", "seal", "rotate", "uninstall",
 }
 
 
@@ -109,7 +125,9 @@ def _gating(verb: str, rest: List[str]) -> Tuple[bool, bool]:
     BANNER (wrong-instance target echo): every state-touching verb — the
     _MUTATING set, all `backup` sub-verbs, and `db` (imports) — so a
     multi-instance operator always sees which instance they hit."""
-    if verb in _MUTATING:
+    from .install import WRITES
+
+    if verb in WRITES or verb in _MUTATING:
         return True, True
     if verb == "backup":
         return rest[:1] == ["restore"], True
@@ -189,6 +207,24 @@ def _dispatch(verb: str, args: List[str], runner: Runner) -> int:
             f"'carlos-ctl {verb}' takes no arguments (got: {' '.join(args)}) — "
             f"behavior knobs for it are environment variables; see the README"
         )
+    from . import install
+
+    s = runner.settings
+    if verb in install.READS or verb in install.WRITES or (verb == "db-migrate" and not args):
+        return install.command(runner, verb, args)
+    if install.location(s, "pending.json").exists() and verb in (
+        "play", "enable", "rebuild", "rollback", "rotate", "db-users", "seal"
+    ):
+        raise CtlError("release in progress. Inspect release-status and use finish-install")
+    if install.location(s, "release.json").exists() and verb in ("rebuild", "rollback"):
+        if args:
+            raise CtlError("managed releases use the pinned manifest and enforce schema checks")
+        return install.command(runner, "upgrade" if verb == "rebuild" else verb, [])
+    if verb in ("cert", "waf"):
+        from . import edge
+        if install.location(s, "pending.json").exists() and args[:1] not in (["status"], ["tail"]):
+            raise CtlError("front door fenced during release maintenance")
+        return edge.cert(runner, args) if verb == "cert" else edge.waf(runner, args)
     if verb == "status":
         return lifecycle.cmd_status(runner)
     if verb == "logs":
@@ -332,7 +368,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             _target_banner(settings)
         if take_lock:
             _acquire_ctl_lock(settings)
-        return _dispatch(verb, rest, runner)
+            from .install import WRITES
+            if _lock_fd is None and verb in WRITES | {"db-migrate"}:
+                raise CtlError("cannot perform release maintenance without an instance lock")
+        from .install import release_lock
+        with release_lock(settings, verb, rest):
+            return _dispatch(verb, rest, runner)
     except CtlError as e:
         print(f"ERROR: {e}", file=sys.stderr)
         return 1

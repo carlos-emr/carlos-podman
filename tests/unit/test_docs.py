@@ -50,6 +50,9 @@ def _dispatch_verbs() -> set:
                 and isinstance(child.value, str)
                 and re.fullmatch(r"[a-z][a-z0-9-]*", child.value)
             )
+    from carlos_ctl.install import READS, WRITES
+
+    verbs.update(READS | WRITES)
     assert len(verbs) > 15, "dispatch parse failed — cli.py layout changed?"
     return verbs
 

@@ -328,6 +328,8 @@
     - drugref/server.xml
     - mariadb/zz-carlos.cnf
     - waf/REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf
+    - waf/REQUEST-900-CARLOS-CLINICAL.conf
+    - waf/RESPONSE-999-CARLOS-CLINICAL.conf
     - waf/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf
     - waf/nginx-headers.conf
     - waf/nginx-limits.conf
@@ -343,6 +345,7 @@
     checksum_algorithm: sha1
   loop: &carlos_sec_confs
     - tomcat/server.xml
+    - tomcat/context.xml
     - drugref/server.xml
     - mariadb/zz-carlos.cnf
     - waf/nginx-headers.conf
@@ -895,6 +898,11 @@
   when: _age_key_stat.stat.exists
 
 # --- pod specs, units, quadlets (playbook-owned) ----------------------------------------
+- name: Check for a verified managed deployment
+  ansible.builtin.stat:
+    path: "{{ carlos_emr_home }}/container/guard/release.json"
+  register: _carlos_managed
+
 - name: Render the pod specs
   ansible.builtin.template:
     src: "{{ item.src }}"
@@ -903,10 +911,18 @@
     # 0644 so the rootless restic file backup can read them.
     mode: "0644"
   loop: >-
-    {{ [{'src': 'carlos-app.yaml.j2', 'dest': carlos_app_pod ~ '.yaml'},
+    {{ [{'src': 'carlos-app.yaml.j2', 'dest': carlos_app_pod ~ ('.base.yaml' if _carlos_managed.stat.exists else '.yaml')},
         {'src': 'carlos-waf.yaml.j2', 'dest': carlos_waf_pod ~ '.yaml'}]
        + ([{'src': 'carlos-obs.yaml.j2', 'dest': carlos_obs_pod ~ '.yaml'}]
           if carlos_obs_enabled | bool else []) }}
+
+- name: Reapply the verified image pins and renderer to the updated template
+  ansible.builtin.command:
+    argv: ["{{ carlos_ctl_bin }}", "release-render"]
+  environment:
+    EMR_HOME: "{{ carlos_emr_home }}"
+  when: _carlos_managed.stat.exists
+  changed_when: false
 
 - name: Render the systemd units and timers
   # NOT rendered here: {{ carlos_instance }}-secrets.service — that unit is

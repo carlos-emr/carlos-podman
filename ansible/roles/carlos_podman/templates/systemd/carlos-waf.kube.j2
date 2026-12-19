@@ -10,6 +10,8 @@
 # No OnFailure={{ carlos_instance }}-alert@ — a user unit cannot trigger a system template
 # (the monitor's 15-min systemctl --user is-active check covers pod failure).
 [Unit]
+ConditionPathExists=!{{ carlos_emr_home }}/container/guard/testing
+ConditionPathExists=!{{ carlos_emr_home }}/container/guard/maintenance
 Description=CARLOS EMR edge pod (ModSecurity WAF)
 # network-online.target rarely exists in a `systemd --user` manager; when it
 # is absent these two lines are inert (missing Wants=/After= are ignored). A

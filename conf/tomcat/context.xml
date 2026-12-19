@@ -11,7 +11,8 @@
      defense-in-depth alongside the app's CSRFGuard). "lax" — not "strict" —
      because the EMR's login redirects and popup flows must keep the session
      on top-level navigations. -->
-<Context>
+<Context suspendWrappedResponseAfterForward="false">
+    <Manager pathname=""/>
     <WatchedResource>WEB-INF/web.xml</WatchedResource>
     <WatchedResource>WEB-INF/tomcat-web.xml</WatchedResource>
     <WatchedResource>${catalina.base}/conf/web.xml</WatchedResource>

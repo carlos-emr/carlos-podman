@@ -332,7 +332,9 @@ def _pull_images(runner: Runner, yamls: List[Path]) -> None:
     s = runner.settings
     log("Pulling images for their current tags (--pull)")
     images = set()
-    img_re = re.compile(r'image: "([^"]+)"')
+    # Role templates use quoted names. PyYAML also emits plain image scalars
+    # in the managed app pod and after a WAF mode change.
+    img_re = re.compile(r"""(?m)^\s*(?:-\s*)?image:\s*["']?([^\s"'#]+)""")
     for f in yamls:
         images.update(img_re.findall(f.read_text()))
     failed = []
@@ -754,6 +756,15 @@ def start_instance_timers(runner: Runner) -> bool:
 
 def cmd_play(runner: Runner, args: List[str]) -> int:
     s = runner.settings
+    from . import install, release
+
+    if install.location(s, "maintenance").exists():
+        raise CtlError("release maintenance incomplete. Use finish-install")
+    managed = install.location(s, "release.json")
+    if managed.exists() and not install.location(s, "testing").exists():
+        active = install.load(managed)
+        install.verify_identity(s, active)
+        release.check_images(runner, active["images"])
     do_pull = False
     for arg in args:
         if arg == "--pull":
@@ -972,6 +983,8 @@ def cmd_play(runner: Runner, args: List[str]) -> int:
         # report success to the operator (and Ansible), flip the blank-datadir
         # guard semantics, and page from every timer against a dead DB.
         for svc in services:
+            if svc == f"{s.waf_pod}.service":
+                install.before_edge(runner)
             if runner.systemctl_user(["restart", svc]).returncode != 0:
                 raise CtlError(
                     f"failed to start {svc} — deploy aborted (no go-live markers or timers "
@@ -991,6 +1004,7 @@ def cmd_play(runner: Runner, args: List[str]) -> int:
             "--network", s.edge_net_name, "--log-driver", "journald", str(s.rendered_yaml),
         ]).returncode != 0:
             raise CtlError(f"kube play failed for {s.rendered_yaml} — deploy aborted")
+        install.before_edge(runner)
         log(f"Starting {s.waf_pod} pod (journald log driver)")
         if runner.podman_user([
             "kube", "play", "--replace", "--network", s.edge_net_name,
@@ -1021,8 +1035,11 @@ def cmd_play(runner: Runner, args: List[str]) -> int:
     # either without moving this adoption before the app pod starts — otherwise
     # the app could create+migrate a fresh `carlos` mid-wait, flip adoption to
     # the refuse-merge branch, and strand the real data in `oscar`.
-    dbops.maybe_adopt_default_schema(runner)
-    db_least_priv_ok = dbops.maybe_provision_db_users(runner)
+    if managed.exists() or install.location(s, "pending.json").exists():
+        db_least_priv_ok = True  # DB-only maintenance already verified the release accounts
+    else:
+        dbops.maybe_adopt_default_schema(runner)
+        db_least_priv_ok = dbops.maybe_provision_db_users(runner)
     # Confirm the app is actually SERVING before any go-live bookkeeping.
     # `systemctl restart` returns 0 once systemd STARTED the units, not once
     # the app is healthy — a DB that then crash-loops (bad secret, wiped
@@ -1762,6 +1779,17 @@ def cmd_check(runner: Runner) -> int:
     check_swap_encryption(runner)
 
     print(f"\n{counts['pass']} passed, {counts['fail']} failed")
+    from . import install
+
+    if install.location(s, "pending.json").exists():
+        bad("release incomplete. Inspect release-status before resuming")
+    elif install.location(s, "release.json").exists():
+        for verb in ("db-validate", "clinical-check"):
+            try:
+                install.command(runner, verb, [])
+                ok(f"managed {verb} passed")
+            except Exception as exc:
+                bad(f"managed {verb} failed ({type(exc).__name__})")
     return 0 if counts["fail"] == 0 else 1
 
 

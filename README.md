@@ -88,6 +88,12 @@ Files:
   PyYAML/bcrypt). Installed by the Ansible role to
   `/usr/local/lib/carlos-ctl/` with a `/usr/local/sbin/carlos-ctl` shim — no
   pip, no PyPI, no network at deploy time. Lifecycle-grouped verbs:
+  `install` / `upgrade` / `finish-install` / `release-status` /
+  `cert` / `waf` / `config diff` / `clinical-check` / `db-info` / `db-validate` /
+  `db-repair` / `db-baseline` / `db-apply-settings` /
+  `bootstrap-admin` / `demo-data` / `cds-import` / `cds-export` /
+  `o19-preflight` / `import-o19` / `release-render`
+  ([managed release](docs/managed-release.md)) /
   `build [--use-cache]` / `source <show|update|set|clear>` (which CARLOS +
   DrugRef versions and artifacts builds use — the release-first sticky pins,
   persisted at `$EMR_HOME/build/.source-pin` and `.source-pin.drugref`) /
@@ -228,6 +234,8 @@ Files:
 
 ## Quick start
 
+[Managed Debian release workflow](docs/managed-release.md) covers the default ON and BC application installation.
+
 > [QUICKSTART.md](QUICKSTART.md) explains both available paths: a small
 > sample-data pod for evaluation and the standard Ontario or British Columbia
 > deployment. The steps below are the full Ansible workflow, including the WAF,
@@ -306,6 +314,26 @@ it. Two alternatives (set `carlos_tls_mode` in host_vars):
 `play` never clobbers an operator-placed cert; in selfsigned mode it only
 (re)generates one that is missing or an expired self-issued pair.
 
+**Use the managed installer on a fresh amd64 host.** After provisioning
+with Ansible, review the [ON and BC release procedure](docs/managed-release.md).
+The following commands install the pinned package payloads in the application
+pod, migrate the database and validate DrugRef and PDF rendering before the
+WAF starts.
+
+~~~bash
+sudo EMR_HOME=/usr/local/emr carlos-ctl install --plan
+sudo EMR_HOME=/usr/local/emr carlos-ctl install
+sudo EMR_HOME=/usr/local/emr carlos-ctl check
+~~~
+
+Retrieve the one-time administrator handoff privately from
+`$EMR_HOME/data/release-state/bootstrap/initial-admin.txt`. Use `upgrade`
+for existing databases and review the separate pre-Flyway adoption steps
+first. Skip the manual image and SQL instructions below for managed releases.
+
+<details>
+<summary>Alternative manual deployment with source, WAR or prebuilt images</summary>
+
 **5. Build the CARLOS and DrugRef images.** The role installed the build
 context to `$EMR_HOME/build/`. The first build resolves each app's newest
 GitHub release (newest non-prerelease by publish time > newest prerelease >
@@ -381,6 +409,8 @@ backup/monitor timers:
 sudo EMR_HOME=/usr/local/emr carlos-ctl play
 sudo EMR_HOME=/usr/local/emr carlos-ctl check
 ```
+
+</details>
 
 **10. Seal secrets** into the SOPS+age single-master bundle (TPM-protected
 key at rest where available) and escrow the age private key AND the full
@@ -801,6 +831,9 @@ requires **double confirmation**: type `yes`, then re-type the instance name
 
 ## carlos.properties (replaces oscar.properties)
 
+New hosts install a short site override. The deployed webapp supplies clinical
+defaults. For existing hosts, run `carlos-ctl config diff` before `upgrade`.
+
 CARLOS locates its override properties file via the JVM flag
 `-Dcarlos_override_properties=/run/carlos-config/carlos.properties` (set in
 `CATALINA_OPTS` in the pod spec). Your editable base file
@@ -811,7 +844,7 @@ $EMR_HOME/container/conf/carlos/carlos.properties
 
 is read by the `carlos-init` initContainer, which assembles the effective
 config (that base plus, if sealing is in use, the db-credential fragment)
-into the `carlos-config` tmpfs `emptyDir` at
+into the instance-specific runtime directory mounted at
 `/run/carlos-config/carlos.properties` and chowns it to the runtime user —
 the app container then reads it read-only. The base lives at a plain,
 editable host path instead of the old `oscar.properties` Podman secret (keep
@@ -910,6 +943,9 @@ installs need nothing — the guard only arms after the first successful
 `play`).
 
 ### Schema
+
+Managed installs use `install` or `upgrade` to apply and validate Flyway.
+The following manual instructions apply to separately built images.
 
 CARLOS's schema is now Flyway-managed upstream: a consolidated
 `V1` genesis baseline plus sequential forward migrations under
@@ -1543,6 +1579,10 @@ to. The log-view password (Caddyfile) and exporter credentials likewise
 survive a disable/enable round trip.
 
 ## DrugRef
+
+Managed deployments load the pinned package dataset into an empty schema
+and run a real lookup before accepting traffic. The following procedure
+covers the independent image build.
 
 Drug and interaction lookups run in the pod's `drugref` container, built by
 `carlos-ctl build` from
@@ -2284,10 +2324,10 @@ the datadir). Full QUERY logging is heavy and can persist PHI inside
 statements — size retention and treat the audit file as PHI if you widen
 the event set.
 
-**Clinical-safety toggles.** `carlos_rx_allergy_checking` (default `no`,
-the inherited upstream value): prescriptions are NOT checked against the
-patient's recorded allergies until a site opts in — interaction warnings
-are separately on. Sites SHOULD evaluate `yes`.
+**Clinical settings.** New installs enable allergy checking at prescribing time
+(`carlos_rx_allergy_checking=yes`), matching the packaged application.
+Existing explicit settings are preserved during upgrades. Review any site
+that still has `RX_ALLERGY_CHECKING=no` with the clinical lead.
 `carlos_jdbc_zero_date` (default `round`): a stored `0000-00-00` becomes a
 REAL date on read — a fabricated clinical date; `convertToNull` surfaces it
 as null instead. Both are host_vars knobs; changes re-render on the next

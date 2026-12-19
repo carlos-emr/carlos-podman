@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 CARLOS Contributors
+name: Debian parity
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  attestations: read
+
+jobs:
+  parity:
+    strategy:
+      fail-fast: false
+      matrix:
+        province: ["on", "bc"]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Install rootless Podman and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y podman uidmap catatonit python3-yaml python3-jinja2 python3-bcrypt
+          podman info
+      - name: Verify release hashes and provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tests/parity/verify.py --stage "$RUNNER_TEMP/packages"
+      - name: Compare migration, grants, DrugRef, restore and PDF results
+        run: |
+          sudo CARLOS_RELEASE_DIR="$RUNNER_TEMP/packages" \
+            python3 tests/parity/integration.py ${{ matrix.province }}

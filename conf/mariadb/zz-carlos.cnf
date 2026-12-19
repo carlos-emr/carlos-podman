@@ -45,7 +45,7 @@ innodb_page_size = 32K
 #   app-affecting decision and is intentionally left off here.
 character-set-server = utf8mb4
 collation-server = utf8mb4_general_ci
-init-connect = 'SET NAMES utf8mb4'
+init-connect = 'SET NAMES utf8mb4 COLLATE utf8mb4_general_ci'
 sql_mode = ""
 
 # OFF to save several hundred MB of instrumentation memory. NOTE: this makes

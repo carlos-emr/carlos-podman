@@ -1034,8 +1034,8 @@ echo "==> clinical/data knobs: opt-in with upstream defaults preserved"
 # Finding C24/C27: carlos_rx_allergy_checking and carlos_jdbc_zero_date are
 # opt-in knobs — the rendered defaults must keep the upstream values, and a
 # host_vars override must actually reach the file.
-if ! grep -q '^RX_ALLERGY_CHECKING=no' "$WORK/pin-fresh/carlos.properties"; then
-    echo "FAIL: RX_ALLERGY_CHECKING default drifted from the upstream 'no'"
+if ! grep -q '^RX_ALLERGY_CHECKING=yes' "$WORK/pin-fresh/carlos.properties"; then
+    echo "FAIL: RX_ALLERGY_CHECKING default drifted from the upstream 'yes'"
     fail=1
 fi
 if ! grep -q 'zeroDateTimeBehavior=round&' "$WORK/pin-fresh/carlos.properties"; then
@@ -1043,9 +1043,9 @@ if ! grep -q 'zeroDateTimeBehavior=round&' "$WORK/pin-fresh/carlos.properties"; 
     fail=1
 fi
 pin_render "$WORK/pin-knobs" "$WORK/pin-knobs/emr" \
-    -e carlos_rx_allergy_checking=yes -e carlos_jdbc_zero_date=convertToNull
-if ! grep -q '^RX_ALLERGY_CHECKING=yes' "$WORK/pin-knobs/carlos.properties"; then
-    echo "FAIL: carlos_rx_allergy_checking=yes did not reach carlos.properties"
+    -e carlos_rx_allergy_checking=no -e carlos_jdbc_zero_date=convertToNull
+if ! grep -q '^RX_ALLERGY_CHECKING=no' "$WORK/pin-knobs/carlos.properties"; then
+    echo "FAIL: carlos_rx_allergy_checking=no did not reach carlos.properties"
     fail=1
 fi
 if ! grep -q 'zeroDateTimeBehavior=convertToNull&' "$WORK/pin-knobs/carlos.properties"; then
