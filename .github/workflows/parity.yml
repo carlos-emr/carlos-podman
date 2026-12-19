@@ -22,13 +22,13 @@ jobs:
       - name: Install rootless Podman and test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y podman uidmap catatonit python3-yaml python3-jinja2 python3-bcrypt
+          sudo apt-get install -y podman uidmap catatonit openssl python3-yaml python3-jinja2 python3-bcrypt
           podman info
       - name: Verify release hashes and provenance
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 tests/parity/verify.py --stage "$RUNNER_TEMP/packages"
-      - name: Compare migration, grants, DrugRef, restore and PDF results
+      - name: Compare Debian data and check WAF, metrics, restore, DrugRef and PDF results
         run: |
           sudo CARLOS_RELEASE_DIR="$RUNNER_TEMP/packages" \
-            python3 tests/parity/integration.py ${{ matrix.province }}
+            python3 tests/parity/integration.py ${{ matrix.province }} --services

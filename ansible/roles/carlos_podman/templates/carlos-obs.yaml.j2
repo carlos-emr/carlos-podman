@@ -40,7 +40,7 @@ spec:
   initContainers:
     # Root-only setup so every store/view container below can run NON-ROOT:
     # guarded chowns of the persistent store dirs and Caddy's writable
-    # emptyDirs (a one-time ownership migration on an existing install, like
+    # runtime directories (a one-time ownership migration on an existing install, like
     # the CarlosDocument-rename precedent — may take a moment on a large log store),
     # plus staging the TLS cert+key into a tmpfs the non-root logview reads
     # (the host certs dir is 0700, so a direct bind mount is untraversable by
@@ -48,7 +48,7 @@ spec:
     # capability used (DAC_OVERRIDE as trim-able safety).
     - name: obs-init
       image: "{{ carlos_caddy_image }}"
-      command: ["sh", "-c", "set -e; for spec in /victoria-logs-data:10010 /victoria-metrics-data:10011 /caddy-data:10013 /caddy-config:10013; do d=${spec%:*}; u=${spec#*:}; [ \"$(stat -c %u \"$d\")\" = \"$u\" ] || chown -R \"$u:$u\" \"$d\"; done; cp /certs-src/fullchain.pem /certs-src/privkey.pem /certs-out/; chmod 0640 /certs-out/fullchain.pem /certs-out/privkey.pem; chown 10013:10013 /certs-out/fullchain.pem /certs-out/privkey.pem"]
+      command: ["sh", "-c", "set -e; for spec in /victoria-logs-data:10010 /victoria-metrics-data:10011 /caddy-data:10013 /caddy-config:10013; do d=${spec%:*}; u=${spec#*:}; [ \"$(stat -c %u \"$d\")\" = \"$u\" ] || chown -R \"$u:$u\" \"$d\"; done; umask 077; rm -f /certs-out/fullchain.pem /certs-out/privkey.pem; cp /certs-src/fullchain.pem /certs-src/privkey.pem /certs-out/; chmod 0640 /certs-out/fullchain.pem /certs-out/privkey.pem; chown 10013:10013 /certs-out/fullchain.pem /certs-out/privkey.pem"]
       securityContext:
         runAsUser: 0
         allowPrivilegeEscalation: false
@@ -365,15 +365,15 @@ spec:
       # Caddy serves on :9443 (>1024) with operator-provided certs. NON-ROOT
       # (uid 10013): the official image defaults to root only for :80/:443
       # binding, which this deployment doesn't use; its writable state
-      # (XDG data/config) lives on emptyDirs chowned by obs-init, and the
-      # TLS cert+key are read from the logview-certs tmpfs emptyDir that
+      # (XDG data/config) lives on runtime directories chowned by obs-init, and the
+      # TLS cert+key are read from the logview-certs runtime directory that
       # obs-init stages them into owned by uid 10013 (the host certs dir is
       # 0700 and untraversable by this uid directly).
       securityContext:
         runAsUser: 10013
         runAsGroup: 10013
         runAsNonRoot: true
-        # Caddy's writable XDG state is already on chowned emptyDirs — the
+        # Caddy's writable XDG state is already on chowned runtime directories — the
         # root filesystem needs no writes.
         readOnlyRootFilesystem: true
         allowPrivilegeEscalation: false
@@ -396,7 +396,7 @@ spec:
       env:
         - name: TZ
           value: "{{ carlos_tz }}"
-        # Point Caddy's writable state at the chowned emptyDirs (the image
+        # Point Caddy's writable state at the chowned runtime directories (the image
         # defaults live under /root when running as uid 0).
         - name: XDG_DATA_HOME
           value: "/caddy-data"
@@ -484,13 +484,16 @@ spec:
     # obs-init). Nothing worth persisting lives here — certs are operator-
     # provided and auto_https is off.
     - name: caddy-data
-      emptyDir:
-        medium: Memory
+      hostPath:
+        path: {{ carlos_run_secrets_dir }}/runtime/caddy-data
+        type: DirectoryOrCreate
     - name: caddy-config
-      emptyDir:
-        medium: Memory
+      hostPath:
+        path: {{ carlos_run_secrets_dir }}/runtime/caddy-config
+        type: DirectoryOrCreate
     # Staged TLS cert+key (tmpfs) the non-root logview reads — obs-init copies
     # them here from the 0700 waf-certs hostPath and chowns to uid 10013.
     - name: logview-certs
-      emptyDir:
-        medium: Memory
+      hostPath:
+        path: {{ carlos_run_secrets_dir }}/runtime/logview-certs
+        type: DirectoryOrCreate

@@ -80,8 +80,8 @@ CREATE USER IF NOT EXISTS 'exporter'@'localhost' IDENTIFIED BY '{exporter}';
 CREATE USER IF NOT EXISTS 'exporter'@'127.0.0.1' IDENTIFIED BY '{exporter}';
 ALTER USER 'exporter'@'localhost' IDENTIFIED BY '{exporter}';
 ALTER USER 'exporter'@'127.0.0.1' IDENTIFIED BY '{exporter}';
-GRANT PROCESS, REPLICATION CLIENT ON *.* TO 'exporter'@'localhost';
-GRANT PROCESS, REPLICATION CLIENT ON *.* TO 'exporter'@'127.0.0.1';
+GRANT PROCESS, REPLICATION CLIENT, REPLICA MONITOR ON *.* TO 'exporter'@'localhost';
+GRANT PROCESS, REPLICATION CLIENT, REPLICA MONITOR ON *.* TO 'exporter'@'127.0.0.1';
 GRANT SELECT ON `performance_schema`.* TO 'exporter'@'localhost';
 GRANT SELECT ON `performance_schema`.* TO 'exporter'@'127.0.0.1';
 -- mysql_secure_installation-equivalent hygiene (finding C24): the official
@@ -253,7 +253,7 @@ def provision_db_accounts(runner: Runner) -> bool:
         f.write("BACKUP_DB_USER=backup\n")
         f.write(f"BACKUP_DB_PASSWORD={secrets_mod.percent_q(pws['backup'])}\n")
     os.replace(backup_env_new, restic_dir / "backup-db.env")
-    # mysqld-exporter .my.cnf (metrics account; PROCESS/REPLICATION CLIENT +
+    # mysqld-exporter .my.cnf (metrics account; PROCESS/REPLICATION CLIENT/REPLICA MONITOR +
     # SELECT on performance_schema only — no PHI table access).
     exporter_new = s.exporter_mycnf_file.with_name(s.exporter_mycnf_file.name + ".new")
     exporter_new.parent.mkdir(parents=True, exist_ok=True)

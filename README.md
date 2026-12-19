@@ -1734,7 +1734,7 @@ series, so the monitor's statvfs sweep remains the authoritative
 all-volumes disk check. Runs as `nobody` with all caps dropped, so 0600
 host secrets stay unreadable) and `mysqld-exporter`
 (MariaDB, via the least-priv `exporter` account provisioned by
-`play`/`db-users` — `PROCESS`/`REPLICATION CLIENT` + `SELECT` on
+`play`/`db-users` — `PROCESS`, `REPLICATION CLIENT`, `REPLICA MONITOR` and `SELECT` on
 `performance_schema` only, no PHI table access) listen on pod loopback /
 the obs pod; `vmagent` scrapes
 them — plus VictoriaLogs' own `/metrics` (its `vl_rows_ingested_total`
@@ -2114,7 +2114,7 @@ sudo carlos-ctl db-users && sudo carlos-ctl play
 
 This creates `carlos` (ALL on `carlos.*`), `drugref` (ALL on `drugref2.*`),
 `backup` (global read/dump/binlog privileges only), and `exporter` (metrics —
-`PROCESS`/`REPLICATION CLIENT` + `SELECT` on `performance_schema` only;
+`PROCESS`, `REPLICATION CLIENT`, `REPLICA MONITOR` and `SELECT` on `performance_schema` only;
 provisioned only when the obs profile is on — re-run `db-users` after
 enabling it), rewrites the credential files with distinct generated
 passwords, and retires root to admin-only use. A compromised webapp then

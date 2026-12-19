@@ -145,18 +145,25 @@ DrugRef seed completion, product and search counts, storage engines,
 reporting grants and an aggregate administrator check. It contains no
 patient records or credentials.
 
-On a disposable Linux host with rootless Podman, Jinja2, PyYAML and bcrypt
+On a disposable Linux host with rootless Podman, OpenSSL, Jinja2, PyYAML and bcrypt
 installed, run both commands as the Podman user.
 
 ```bash
-sudo python3 tests/parity/integration.py on
-sudo python3 tests/parity/integration.py bc
+sudo python3 tests/parity/integration.py on --services
+sudo python3 tests/parity/integration.py bc --services
 ```
 
 The harness creates an isolated database, replays the role-generated
 application pod, checks repeat provisioning against a site marker, restores
 two tables into a scratch schema, and probes CARLOS, DrugRef and the PDF
-renderer. The make targets are `install-integration`, `upgrade-integration`,
+renderer. The optional `--services` flag adds the role's WAF, database
+exporter, vmagent, VictoriaMetrics and Caddy to the isolated test pod. It
+checks HTTPS login through the WAF, a challenge for anonymous access and an
+authenticated query for live MariaDB metrics. The fixture publishes no host
+ports and reads no host journal. Test the actual network split, alert delivery
+and log collection on a staging host.
+
+The make targets are `install-integration`, `upgrade-integration`,
 `restore-integration` and `clinical-integration` with `PROVINCE=on` or
 `PROVINCE=bc`. The repeat test uses the same release. Before a live upgrade,
 exercise the actual prior release, off-host restic restore and binlog replay,

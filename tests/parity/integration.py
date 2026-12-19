@@ -24,6 +24,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
+import services
 from carlos_ctl import dbops, edge, install, podspec, release
 from carlos_ctl.config import Settings
 from carlos_ctl.runner import Runner
@@ -33,11 +34,12 @@ HERE = Path(__file__).parent
 ROLE = ROOT / "ansible/roles/carlos_podman"
 
 
-def fixture(runner, db_image):
+def fixture(runner, options):
     s = runner.settings
     defaults = yaml.safe_load((ROLE / "defaults/main.yml").read_text())
     defaults.update(
         carlos_edge_net_name=s.edge_net_name,
+        carlos_net_name=s.net_name,
         carlos_obs_pod=s.obs_pod,
         carlos_billing_province=s.get("CARLOS_PROVINCE").upper(),
         carlos_emr_home=str(s.emr_home),
@@ -60,8 +62,8 @@ def fixture(runner, db_image):
         carlos_mem_limit="4Gi",
         carlos_drugref_mem_limit="1Gi",
     )
-    if db_image:
-        defaults["carlos_db_image"] = db_image
+    if options.db_image:
+        defaults["carlos_db_image"] = options.db_image
     j = jinja2.Environment(undefined=jinja2.StrictUndefined)
     j.filters.update(bool=bool, basename=os.path.basename, ternary=lambda c, x, y: x if c else y)
 
@@ -71,7 +73,10 @@ def fixture(runner, db_image):
             + "\n"
         )
 
+    if options.services:
+        services.configure(defaults, j, options.service_prefix)
     spec = yaml.safe_load(render("carlos-app.yaml"))
+    credential = services.include(runner, spec, defaults, render) if options.services else None
     spec["spec"]["hostAliases"] = [{"ip": "127.0.0.1", "hostnames": [s.app_pod]}]
     for volume in spec["spec"]["volumes"]:
         if "hostPath" in volume:
@@ -93,12 +98,18 @@ def fixture(runner, db_image):
             path.chmod(0o644)
     for path in [s.emr_home, *s.emr_home.rglob("*")]:
         shutil.chown(path, s.service_user, pwd.getpwnam(s.service_user).pw_gid)
+    if options.services:
+        (s.conf_dir / "waf/certs/privkey.pem").chmod(0o600)
+        caddy = s.conf_dir / "caddy/Caddyfile"
+        caddy.chmod(0o600)
+        runner.podman_user(["unshare", "chown", "10013:10013", str(caddy)], check=True)
+    return credential
 
 
 def run(runner, options):
     s = runner.settings
     pod = runner.podman_user
-    fixture(runner, options.db_image)
+    credential = fixture(runner, options)
     if options.prefix:
         images = {name: f"{options.prefix}-{name}:v1" for name in release.TARGETS}
         images.update(
@@ -224,6 +235,8 @@ def run(runner, options):
         for directory in ("document", "incomingdocs", "billing/invoices", "fax-incoming"):
             if not (s.document_store / "carlos" / directory).is_dir():
                 raise CtlError("incomplete document skeleton")
+        if credential:
+            services.check(runner, credential)
         install.helper(runner, state, "probe")
         install.helper(runner, state, "validate")
         compare()
@@ -245,6 +258,8 @@ if __name__ == "__main__":
     parser.add_argument("--user", default=os.environ.get("SUDO_USER"))
     parser.add_argument("--prefix")
     parser.add_argument("--db-image")
+    parser.add_argument("--services", action="store_true")
+    parser.add_argument("--service-prefix")
     opts = parser.parse_args()
     if os.geteuid() or not opts.user or not pwd.getpwnam(opts.user).pw_uid:
         sys.exit("use sudo with a non-root Podman user")
