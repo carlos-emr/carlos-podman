@@ -90,7 +90,7 @@ Files:
   pip, no PyPI, no network at deploy time. Lifecycle-grouped verbs:
   `install` / `upgrade` / `finish-install` / `release-status` /
   `cert` / `waf` / `config diff` / `clinical-check` / `db-info` / `db-validate` /
-  `db-repair` / `db-baseline` / `db-apply-settings` /
+  `db-repair` / `db-baseline` / `db-apply-settings` / `db-sync-reporting` /
   `bootstrap-admin` / `demo-data` / `cds-import` / `cds-export` /
   `o19-preflight` / `import-o19` / `release-render`
   ([managed release](docs/managed-release.md)) /
@@ -2257,6 +2257,9 @@ What each one does:
   on a sealed host, and an **automatic app+WAF restart** so the running app
   never sits on retired credentials. `--no-restart` defers the bounce for a
   batched maintenance window — then finish with `carlos-ctl play` promptly.
+  On a managed release, a reporting failure still returns an error after
+  the core credential handoff. Use `sudo carlos-ctl db-sync-reporting` to
+  retry reporting grants and validation without changing the core passwords.
 - **`rotate db-root`** changes root inside the db container and refreshes the
   `carlos-db` Podman secret. If the secret is in use it says so and defers —
   the secret only bootstraps an *empty* datadir, so that can wait (re-run the
@@ -2622,7 +2625,9 @@ Behavior changes an existing install should review before/after pulling:
   `.cert-restart-needed` marker (retried daily, nagged by the monitor,
   cleared by a healthy `play`). On a not-yet-deployed instance (first-time
   acme issuance before the first play) consumer restarts are skipped and the
-  run stays rc 0.
+  run stays rc 0. During managed maintenance both `cert-renew` and
+  `cert acme` may install the pair. `finish-install` starts the consumers
+  after the release checks pass.
 - **Binlog snapshot retention only applies while nightly fulls are fresh**:
   during a full-backup outage the 15-minute ships keep accumulating instead
   of age-expiring, preserving the replay chain that rolls the last good dump
@@ -3085,7 +3090,8 @@ sudo carlos-ctl finish-install
 
 For [managed releases](docs/managed-release.md#existing-installations-and-recovery),
 restore the matching documents and configuration before `finish-install`.
-After a point-in-time restore the controller requires a fresh full backup
+After a point-in-time restore, base-dump-only recovery or an accepted gap
+in the final binlog shipment, the controller requires a fresh full backup
 and restore drill before it reopens the clinic. If a reboot stopped the
 database during a managed restore, use `sudo carlos-ctl finish-install --database-only`
 before retrying the restore.

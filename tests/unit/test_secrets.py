@@ -275,8 +275,9 @@ class TestSecretsUnitReap:
         )
         cleanup = next(line for line in rendered.splitlines() if line.startswith("ExecStop="))
         assert "runuser -u emr -- /bin/rm -f" in cleanup
-        assert "/run/carlos-emr/runtime/carlos-config/carlos.properties" in cleanup
-        assert "/run/carlos-emr/runtime/drugref-config/drugref2.properties" in cleanup
+        assert "/run/carlos-emr/carlos-db.properties" in cleanup
+        assert "/run/carlos-emr/drugref-db.properties" in cleanup
+        assert "/runtime/" not in cleanup
         assert "ReadWritePaths=-/usr/local/emr/secrets-private" in rendered
         # and it must appear AFTER the ReadOnlyPaths line it overrides.
         assert rendered.index("ReadOnlyPaths=") < rendered.index(
@@ -801,3 +802,20 @@ class TestRecoveryWrapWriter:
         monkeypatch.setattr("sys.stdin", type("T", (), {"isatty": lambda self: False})())
         _maybe_write_recovery_wrap(r)
         assert not r.settings.age_key_recovery_file.exists()
+
+
+@pytest.mark.parametrize("rc,state", [(0, "Running"), (0, "Exited"), (1, ""), (125, "")])
+def test_assembled_configuration_removed_only_after_app_stops(tmp_path, monkeypatch, rc, state):
+    from types import SimpleNamespace
+
+    from carlos_ctl import pod_hooks
+
+    files = [tmp_path / "carlos-config/carlos.properties",
+             tmp_path / "drugref-config/drugref2.properties"]
+    for path in files:
+        path.parent.mkdir()
+        path.write_text("site=clinic\n")
+    monkeypatch.setattr(pod_hooks.subprocess, "run",
+                        lambda *a, **k: SimpleNamespace(returncode=rc, stdout=state))
+    pod_hooks.cleanup_app("test-app", tmp_path)
+    assert all(path.exists() == (rc != 1 and state != "Exited") for path in files)

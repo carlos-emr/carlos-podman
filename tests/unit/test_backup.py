@@ -3,6 +3,7 @@
 """Unit tests for BackupContext credential/tunable resolution — the fail-
 closed guards that decide WHERE backups go and WHAT retention applies."""
 
+import json
 import os
 import subprocess
 import time
@@ -363,16 +364,62 @@ class TestRestoreToLatestOrdering:
             f"< load({load_i})"
         )
 
-    @pytest.mark.parametrize("outcome", ["dry", "preload", "failure", "success", "rewind"])
+    @pytest.mark.parametrize("blocked", [None, "carlos", "drugref"])
+    def test_restore_resolves_both_writers_after_confirmation(
+        self, mk_runner, monkeypatch, blocked
+    ):
+        from carlos_ctl import backup, install
+
+        runner = mk_runner("CARLOS_DB_ROOT_PASSWORD=rootpw\nCARLOS_PROVINCE=on\n")
+        ctx = self._wire(runner, monkeypatch)
+        s = runner.settings
+        monkeypatch.setattr(s, "quadlet_dir", lambda: s.emr_home / "units")
+        install.save(install.location(s, "release.json"), {
+            "province": "on", "database": "carlos", "schema": "9",
+            "release": "active", "images": {"carlos": "active"},
+        })
+        # Neither writer is in the DB preflight listing. Both appear during input.
+        runner.script("podman", "ps", out=f"{s.app_pod}-db\n")
+        monkeypatch.setattr(backup.sys.stdin, "isatty", lambda: True)
+
+        def confirm(prompt):
+            runner.run(["confirmation"])
+            if blocked:
+                runner.script("stop", "-t", "20", "--ignore", f"{s.app_pod}-{blocked}", rc=1)
+            return f"RESTORE {s.instance}"
+
+        monkeypatch.setattr("builtins.input", confirm)
+        try:
+            if blocked:
+                with pytest.raises(CtlError, match="cannot stop"):
+                    backup._restore_pitr(ctx, [])
+                assert not runner.called_with("ship-binlogs-marker")
+                assert not ctx.test_load_kwargs
+            else:
+                assert backup._restore_pitr(ctx, [])
+                for suffix in ("carlos", "drugref"):
+                    stopped = self._idx(runner, "stop", "--ignore", f"{s.app_pod}-{suffix}")
+                    assert self._idx(runner, "confirmation") < stopped
+                    assert stopped < self._idx(runner, "ship-binlogs-marker")
+        finally:
+            ctx.close()
+
+    @pytest.mark.parametrize("outcome", [
+        "dry", "preload", "failure", "success", "rewind", "base", "unshipped",
+    ])
     def test_restore_invalidates_pending_acceptance_only_on_live_write(
         self, mk_runner, monkeypatch, outcome
     ):
         from carlos_ctl import backup, install
 
         runner = mk_runner("CARLOS_DB_ROOT_PASSWORD=rootpw\nCARLOS_RESTORE_CONFIRMED=carlos\n"
-                           "CARLOS_PROVINCE=bc\n")
-        problem = "chain unavailable" if outcome == "preload" else None
+                           "CARLOS_PROVINCE=bc\n"
+                           f"CARLOS_RESTORE_BASE_DUMP_ONLY={int(outcome == 'base')}\n"
+                           f"CARLOS_RESTORE_ACCEPT_UNSHIPPED={int(outcome == 'unshipped')}\n")
+        problem = "chain unavailable" if outcome in ("preload", "base") else None
         ctx = self._wire(runner, monkeypatch, chain_problem=problem)
+        if outcome == "unshipped":
+            ctx.ship_binlogs = lambda: False
         s = runner.settings
         monkeypatch.setattr(s, "quadlet_dir", lambda: s.emr_home / "units")
         pending = install.location(s, "pending.json")
@@ -393,7 +440,7 @@ class TestRestoreToLatestOrdering:
                 assert not install.location(s, "maintenance").exists()
             else:
                 assert state["phase"] == ("restored" if ok else "restoring")
-                assert state.get("rewound", False) == (outcome == "rewind")
+                assert state.get("rewound", False) == (outcome in ("rewind", "base", "unshipped"))
                 assert state["images"] == release["images"] and state["action"] == "restore"
                 assert "snapshot" not in state and install.location(s, "maintenance").exists()
         finally:
@@ -1033,5 +1080,37 @@ def test_restore_drill_matches_source_row_limits(mk_runner, page_size, strict):
         assert _drill_innodb_options(ctx) == []
         with pytest.raises(CtlError, match="live InnoDB"):
             _drill_innodb_options(ctx, require_source=True)
+    finally:
+        ctx.close()
+
+
+@pytest.mark.parametrize("short", [True, False])
+def test_drill_uses_the_writer_id_despite_repository_time(mk_runner, short):
+    from carlos_ctl import backup
+
+    runner = mk_runner("CARLOS_DOCS_MIN_FILES=0\n")
+    _write_restic_env(runner, "RESTIC_PASSWORD=pw\nRESTIC_REPOSITORY=s3:bucket/repo\n")
+    ctx = BackupContext(runner)
+    try:
+        receipt = backup.MaintenanceBackup()
+        written = "b" * 64
+        prefix = written[:8] if short else written
+        row = dict(id=written, hostname=ctx.snapshot_host, tags=["db"])
+        # An earlier dump sorts first after a clock correction.
+        runner.script("snapshots", "--latest", out=json.dumps([dict(row, id="a" * 64)]))
+        runner.script("snapshots", "--json", prefix, out=json.dumps([row]))
+        receipt.record(ctx, json.dumps(dict(message_type="summary", snapshot_id=prefix)))
+        assert receipt.snapshot_id == written
+        assert not runner.called_with("snapshots", "--latest")
+        runner.script("dump", written, rc=1)
+        assert not backup._verify_restore(ctx, db_snapshot=receipt.snapshot_id)
+        assert runner.called_with("stats", written)
+        assert runner.called_with("dump", written)
+        assert not runner.called_with("dump", "latest", "--host", ctx.snapshot_host, "--tag", "db")
+        for invalid in ([], [row, row], [dict(row, hostname="another")],
+                        [dict(row, tags=["docs"])], [dict(row, id="a" * 64)]):
+            runner.script("snapshots", "--json", prefix, out=json.dumps(invalid))
+            with pytest.raises(CtlError, match="cannot identify"):
+                receipt.record(ctx, json.dumps(dict(message_type="summary", snapshot_id=prefix)))
     finally:
         ctx.close()

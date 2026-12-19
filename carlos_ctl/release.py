@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Tuple
 
 from .config import Settings
 from .runner import Runner
-from .util import CtlError, atomic_write, log, set_kv
+from .util import CtlError, atomic_write, log
 
 ROOT = Path(__file__).resolve().parents[1] / "release"
 TARGETS = ("carlos", "drugref", "renderer", "provisioner")
@@ -274,13 +274,31 @@ def changes(s: Settings, token: str) -> Props:
     }
 
 
+def _apply_properties(content: str, updates: Props) -> str:
+    """Combine all edits into one checked replacement of each site file."""
+    remaining = updates.copy()
+    lines = []
+    for line in content.split("\n"):
+        key = line.partition("=")[0]
+        if key in remaining:
+            line = f"{key}={remaining.pop(key)}"
+        lines.append(line)
+    if lines and lines[-1] == "":
+        lines.pop()
+    lines.extend(f"{key}={value}" for key, value in remaining.items())
+    return "\n".join(lines) + "\n"
+
+
 def config_diff(s: Settings, apply: bool = False) -> int:
-    content = s.properties_file.read_text()
+    original = s.properties_file.read_bytes()
+    content = original.decode().replace("\r\n", "\n").replace("\r", "\n")
     migrated, removed = overlay(content)
     migrated, props = _normalized(migrated)
     drugref = s.drugref_properties_file
-    original_drugref = drugref.read_text() if drugref.is_file() else ""
-    drugref_content, _ = _normalized(original_drugref)
+    original_drugref = drugref.read_bytes() if drugref.is_file() else b""
+    drugref_content, _ = _normalized(
+        original_drugref.decode().replace("\r\n", "\n").replace("\r", "\n")
+    )
     token = props.get("eform_pdf_browser_service_url", "").split("/")[-1]
     if not re.fullmatch("[0-9a-f]{64}", token):
         token = secrets.token_hex(32)
@@ -307,16 +325,22 @@ def config_diff(s: Settings, apply: bool = False) -> int:
         return 0
     if not drugref.is_file():
         raise CtlError("missing DrugRef properties. Re-run the role")
-    for path, old, new in (
-        (s.properties_file, content, migrated),
-        (drugref, original_drugref, drugref_content),
-    ):
-        if old != new:
-            atomic_write(path, new, owner=path.stat())
-    for key, value in updates.items():
-        set_kv(s.properties_file, key, value)
-    set_kv(s.drugref_properties_file, "db_driver", "org.mariadb.jdbc.Driver")
-    set_kv(s.drugref_properties_file, "db_url", "jdbc:mariadb://127.0.0.1:3306/drugref2")
+    drugref_updates = {
+        "db_driver": "org.mariadb.jdbc.Driver",
+        "db_url": "jdbc:mariadb://127.0.0.1:3306/drugref2",
+    }
+    replacements = (
+        (s.properties_file, original, _apply_properties(migrated, updates)),
+        (drugref, original_drugref, _apply_properties(drugref_content, drugref_updates)),
+    )
+    # Detect an already changed pair before writing either member. The
+    # atomic writer checks each file again after preparing its replacement.
+    for path, old, _new in replacements:
+        if path.read_bytes() != old:
+            raise CtlError(f"{path.name} changed during conversion. Review config diff and retry")
+    for path, old, new in replacements:
+        if old != new.encode():
+            atomic_write(path, new, owner=path.stat(), expected=old)
     # Only this token enters the renderer. It has no database or document mounts.
     prefix = s.conf_dir / "renderer" / "prefix"
     if prefix.parent.is_symlink():

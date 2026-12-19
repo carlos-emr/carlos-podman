@@ -856,10 +856,9 @@ ExecStart=/usr/local/sbin/carlos-ctl secrets render
 # Wipe the unsealed plaintext on stop so a `systemctl stop` (maintenance,
 # decommission-without-reboot) doesn't leave DB credentials in the /run tmpfs.
 # The instance user owns the runtime directories. Clean up as that user too.
+# A reseal restarts only this service. Live assembled files belong to the app pod.
 ExecStop=/usr/sbin/runuser -u {service_user} -- /bin/rm -f \
-    {run_dir}/carlos-db.properties {run_dir}/drugref-db.properties \
-    {run_dir}/runtime/carlos-config/carlos.properties \
-    {run_dir}/runtime/drugref-config/drugref2.properties
+    {run_dir}/carlos-db.properties {run_dir}/drugref-db.properties
 # Sweep any decrypted age-key tempfile the render staged in /run tmpfs
 # (age.* / age-recovery.*). The render removes them in a finally block, but a
 # SIGKILL (OOM, `systemctl kill -s KILL`) between the systemd-creds/openssl
@@ -1496,11 +1495,17 @@ def _rotate_db(runner: Runner, args: List[str]) -> int:
             "app still runs as db root — provision least-privilege accounts first: "
             "carlos-ctl db-users"
         )
-    if not dbops.provision_db_accounts(runner):
-        raise CtlError(
-            "rotation aborted AFTER the DB accounts were re-passworded — see the warnings "
-            "above for the recovery path"
-        )
+    failure = None
+    try:
+        if not dbops.provision_db_accounts(runner):
+            raise CtlError(
+                "rotation aborted AFTER the DB accounts were re-passworded — see the warnings "
+                "above for the recovery path"
+            )
+    except dbops.ReportingError as exc:
+        # Only raised after the verified core stores and any reseal completed.
+        # Reload those credentials even when reporting still needs attention.
+        failure = exc
     if do_restart:
         dbops.restart_app_and_waf(runner)
     else:
@@ -1508,6 +1513,8 @@ def _rotate_db(runner: Runner, args: List[str]) -> int:
             "--no-restart: apply the rotated credentials with 'carlos-ctl play' (or restart "
             "the app pod) BEFORE the app's pooled connections recycle"
         )
+    if failure:
+        raise failure
     return 0
 
 

@@ -283,7 +283,8 @@ def set_kv(path: Path, key: str, value: str) -> None:
 
 
 def atomic_write(path: Path, content: str, mode: int = 0o600, *,
-                 owner: Optional[os.stat_result] = None, durable: bool = False) -> None:
+                 owner: Optional[os.stat_result] = None, durable: bool = False,
+                 expected: Optional[bytes] = None) -> None:
     """Write-then-rename with the target mode from birth (no world-readable
     window) — the pattern every secret-bearing render in the bash used."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -297,6 +298,10 @@ def atomic_write(path: Path, content: str, mode: int = 0o600, *,
             if durable:
                 f.flush()
                 os.fsync(fd)
+        # A site editor need not participate in the controller lock. Check
+        # immediately before rename to narrow the race with an external save.
+        if expected is not None and path.read_bytes() != expected:
+            raise CtlError(f"{path.name} changed during conversion. Review config diff and retry")
         os.replace(tmp, path)
         if durable:
             parent = os.open(path.parent, os.O_DIRECTORY | os.O_RDONLY)

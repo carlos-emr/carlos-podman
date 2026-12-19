@@ -222,7 +222,11 @@ def run(runner, options):
                 raise CtlError("managed account rotation failed")
             if old == release.values(s.properties_file.read_text())["db_reporting_password"]:
                 raise CtlError("reporting password was not rotated")
-            print("Managed account rotation and reporting grants passed", flush=True)
+            rotated = s.properties_file.read_bytes(), s.drugref_properties_file.read_bytes()
+            install.command(runner, "db-sync-reporting", [])
+            if rotated != (s.properties_file.read_bytes(), s.drugref_properties_file.read_bytes()):
+                raise CtlError("reporting retry changed the application credentials")
+            print("Managed account rotation and reporting-only retry passed", flush=True)
             compare()
         if options.suite in ("all", "restore"):
             # The fixture has no patient data. Restore to an isolated schema in the same pod.

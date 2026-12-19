@@ -37,6 +37,7 @@ MANAGED RELEASE (verified Debian payloads, rootless Podman):
   cert status|selfsigned|manual|acme    use the TLS mode set by Ansible
   waf status|tail [lines]|reload|detect-only|blocking
   db-info | db-validate | db-migrate | db-repair | db-apply-settings
+  db-sync-reporting     retry managed reporting grants without rotating the core accounts
   db-baseline [--dry-run | --stamp-only]   explicitly adopt a pre-Flyway database
   bootstrap-admin | demo-data
   cds-import | cds-export | o19-preflight | import-o19 (experimental)
@@ -217,8 +218,7 @@ def _dispatch(verb: str, args: List[str], runner: Runner) -> int:
     if verb in install.READS or verb in install.WRITES or (verb == "db-migrate" and not args):
         return install.command(runner, verb, args)
     if install.location(s, "pending.json").exists() and verb in (
-        "play", "enable", "rebuild", "rollback", "rotate", "db-users", "seal", "db-migrate",
-        "cert-renew"
+        "play", "enable", "rebuild", "rollback", "rotate", "db-users", "seal", "db-migrate"
     ):
         raise CtlError("release in progress. Inspect release-status and use finish-install")
     if install.location(s, "release.json").exists() and verb in ("rebuild", "rollback"):
@@ -227,7 +227,8 @@ def _dispatch(verb: str, args: List[str], runner: Runner) -> int:
         return install.command(runner, "upgrade" if verb == "rebuild" else verb, [])
     if verb in ("cert", "waf"):
         from . import edge
-        if install.location(s, "pending.json").exists() and _gating(verb, args)[0]:
+        if (install.location(s, "pending.json").exists() and _gating(verb, args)[0]
+                and not (verb == "cert" and args == ["acme"])):
             raise CtlError("front door fenced during release maintenance")
         return edge.cert(runner, args) if verb == "cert" else edge.waf(runner, args)
     if verb == "status":

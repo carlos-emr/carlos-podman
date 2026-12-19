@@ -24,6 +24,7 @@ from .config import Settings
 from .runner import Runner
 from .util import (
     CtlError,
+    atomic_write,
     chown_to_service_user,
     first_match,
     log,
@@ -126,6 +127,31 @@ def require_provisioning_prereqs(runner: Runner) -> None:
             f"installed {legacy} predates the single-master secrets backend — re-run the "
             f"provisioning playbook (its cleanup task removes superseded helpers) first"
         )
+
+
+class ReportingError(CtlError):
+    """Core account files are ready to use even though reporting needs a retry."""
+
+
+_REPORTING_PENDING = "core credentials ready, reporting pending\n"
+
+
+def retry_reporting(runner: Runner) -> int:
+    from . import install, release
+
+    s = runner.settings
+    if install.location(s, "pending.json").exists():
+        raise CtlError("finish the pending release before synchronizing reporting")
+    active = install.load(install.location(s, "release.json"))
+    install.verify_identity(s, active)
+    release.check_images(runner, active["images"])
+    marker = s.conf_dir / ".db-provision-incomplete"
+    if marker.exists() and marker.read_text() != _REPORTING_PENDING:
+        raise CtlError("core provisioning incomplete. Reconcile the core accounts first")
+    runner.require_db_running()
+    install.helper(runner, active, "sync-reporting")
+    marker.unlink(missing_ok=True)
+    return 0
 
 
 def provision_db_accounts(runner: Runner) -> bool:
@@ -290,6 +316,7 @@ def provision_db_accounts(runner: Runner) -> bool:
 
     active = install.location(s, "release.json")
     managed = active.is_file() and not install.location(s, "pending.json").exists()
+    reporting_failed = False
     try:
         if managed:
             state = install.load(active)
@@ -298,13 +325,27 @@ def provision_db_accounts(runner: Runner) -> bool:
             password = pysecrets.token_hex(32)
             install.helper(runner, state, "reporting", report_password=password)
             set_kv(s.properties_file, "db_reporting_password", password)
+    except (CtlError, OSError, subprocess.SubprocessError, ValueError):
+        reporting_failed = True
     finally:
         if secrets_mod.bundle_available(runner):
             log("Folding the rotated credentials into the secrets bundle")
             if secrets_mod.cmd_seal(runner):
                 raise CtlError("could not reseal the rotated credentials")
     if managed:
-        install.helper(runner, state, "sync-reporting")
+        if not reporting_failed:
+            try:
+                install.helper(runner, state, "sync-reporting")
+            except (CtlError, OSError, subprocess.SubprocessError):
+                reporting_failed = True
+        if reporting_failed:
+            try:
+                atomic_write(incomplete, _REPORTING_PENDING, mode=0o644)
+            except OSError:
+                warn("cannot update the reporting marker. Inspect the credential stores")
+            raise ReportingError(
+                "reporting failed after core rotation. Retry with carlos-ctl db-sync-reporting"
+            )
     incomplete.unlink(missing_ok=True)
     log("Rewrote carlos.properties, drugref2.properties, backup-db.env, and exporter.my.cnf")
     return True

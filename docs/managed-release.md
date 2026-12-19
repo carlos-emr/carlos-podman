@@ -88,6 +88,10 @@ stays off unless explicitly enabled. If the inventory conflicts with the
 existing `billregion`, the installer stops before maintenance. Verify the
 clinic province and correct the inventory. Resolve duplicate managed
 settings and continued property lines before applying the conversion.
+Avoid editing either properties file during conversion. The installer
+rechecks both files and checks each one again just before replacement.
+If it detects a change, review `config diff` before retrying. External
+editors do not share the installer lock.
 
 ```bash
 sudo carlos-ctl upgrade --plan
@@ -109,6 +113,8 @@ baseline command.
 An unknown database, opposite province, stale backup stamp
 or failed restore drill blocks automatic migration. Schema updates require a
 fresh full backup, a document snapshot and a successful restore drill.
+The drill uses the database snapshot ID returned by the backup command,
+so changes to the host clock cannot select an older dump.
 The scratch database uses the live InnoDB page size and strict mode so
 wide BC forms can be restored on the same terms as the source database.
 The existing `formRourke2009` exception still applies. That table exceeds
@@ -125,18 +131,24 @@ restore the matching database snapshot, documents, configuration and images
 using the [recovery instructions](../README.md). Pending work is recorded
 in `container/guard/pending.json`. Quadlet conditions keep the front door
 closed during maintenance. Each retry validates the database again. The
-controller permits the WAF to start only after the clinical checks pass.
+controller permits one WAF start after the clinical checks pass. Quadlet
+consumes that permission from a pipe. If the controller exits before the
+start, the permission expires. Reapply the role to install both the unit
+and the controller changes. A role rerun during an interrupted first
+install updates the base pod spec for the next `finish-install`.
 
 A live `backup restore` replaces the old acceptance record before loading
 data. If the restore fails, keep the clinic offline and rerun the restore
 after fixing the cause. On success, review `release-status` and use
 `finish-install` to validate the restored database and reopen the clinic.
 This path does not run migrations. By default it uses the committed release.
-Supplying the full pre-upgrade snapshot ID recorded on that release selects
-its predecessor when available. Verify the images and configuration match
+The last snapshot column in `release-status` identifies the predecessor
+backup. Supply its full ID with `--snapshot` to select the associated
+images. Later backups on the same release preserve this association. Verify the images and configuration match
 the point in time you are recovering, especially after binlog replay.
-For a point-in-time restore, recover the matching documents and configuration
-before running `finish-install`. The controller takes a new full backup and
+Recover matching documents and configuration before `finish-install`.
+After a point-in-time or base-dump-only restore, or if you accepted a
+failed final binlog shipment, the controller takes a new full backup and
 requires a successful restore drill before allowing new writes. This keeps
 the discarded binlog history out of future restores.
 
@@ -159,7 +171,15 @@ the release upgrade path.
 
 * `cert status` inspects the chain. `cert selfsigned`, `cert manual` and
   `cert acme` follow the inventory TLS mode. Set ACME email and firewall
-  policy through Ansible. `cert-renew` remains the timer entry point.
+  policy through Ansible. During maintenance, `cert-renew` and `cert acme`
+  can restore missing ACME files. Consumer restarts wait for
+  `finish-install`. Self-signed generation includes IP addresses as IP
+  subject alternative names. The controller can repair the previous
+  self-issued DNS-literal format.
+* `rotate db` applies verified core passwords even when reporting fails.
+  `--no-restart` keeps the manual restart choice. Retry the reporting grants
+  and validation with `db-sync-reporting`. A standalone reseal keeps both
+  live application configuration files until the app pod is removed.
 * `waf status`, `waf tail 50` and `waf reload` operate on the instance's
   WAF. Treat audit logs as sensitive. `waf detect-only` disables blocking
   for diagnosis. Run `waf blocking` afterwards and verify status.

@@ -903,6 +903,16 @@
     path: "{{ carlos_emr_home }}/container/guard/release.json"
   register: _carlos_managed
 
+- name: Check for a base spec retained during a first install
+  ansible.builtin.stat:
+    path: "{{ carlos_emr_home }}/container/{{ carlos_app_pod }}.base.yaml"
+  register: _carlos_base_spec
+
+- name: Check whether the controller will reapply pins on resume
+  ansible.builtin.stat:
+    path: "{{ carlos_emr_home }}/container/guard/pending.json"
+  register: _carlos_pending
+
 - name: Render the pod specs
   ansible.builtin.template:
     src: "{{ item.src }}"
@@ -911,7 +921,7 @@
     # 0644 so the rootless restic file backup can read them.
     mode: "0644"
   loop: >-
-    {{ [{'src': 'carlos-app.yaml.j2', 'dest': carlos_app_pod ~ ('.base.yaml' if _carlos_managed.stat.exists else '.yaml')},
+    {{ [{'src': 'carlos-app.yaml.j2', 'dest': carlos_app_pod ~ ('.base.yaml' if _carlos_managed.stat.exists or _carlos_base_spec.stat.exists else '.yaml')},
         {'src': 'carlos-waf.yaml.j2', 'dest': carlos_waf_pod ~ '.yaml'}]
        + ([{'src': 'carlos-obs.yaml.j2', 'dest': carlos_obs_pod ~ '.yaml'}]
           if carlos_obs_enabled | bool else []) }}
@@ -921,7 +931,9 @@
     argv: ["{{ carlos_ctl_bin }}", "release-render"]
   environment:
     EMR_HOME: "{{ carlos_emr_home }}"
-  when: _carlos_managed.stat.exists
+  when:
+    - _carlos_managed.stat.exists
+    - not _carlos_pending.stat.exists
   changed_when: false
 
 - name: Render the systemd units and timers
@@ -1341,7 +1353,9 @@
       - -subj
       - "/CN={{ carlos_server_name }}"
       - -addext
-      - "subjectAltName=DNS:{{ carlos_server_name }},IP:{{ carlos_bind_ip }}"
+      - >-
+        subjectAltName={{ 'IP' if carlos_server_name is ansible.utils.ip_address else 'DNS' }}:{{ carlos_server_name }}{{
+        ',IP:' ~ carlos_bind_ip if carlos_server_name != carlos_bind_ip else '' }}
       - -keyout
       - "{{ carlos_conf_dir }}/waf/certs/privkey.pem"
       - -out

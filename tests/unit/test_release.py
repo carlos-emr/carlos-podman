@@ -4,6 +4,7 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -96,7 +97,7 @@ def test_maintenance_excludes_scheduled_backup(mk_settings):
 
 def test_skip_is_not_a_backup(monkeypatch, mk_runner):
     runner = mk_runner()
-    monkeypatch.setattr(install.backup, "cmd_backup", lambda *_: 0)
+    monkeypatch.setattr(install.backup, "cmd_backup", lambda *a, **k: 0)
     with pytest.raises(CtlError, match="backup full"):
         install.snapshot(runner)
 
@@ -381,7 +382,7 @@ def test_mutations_fenced_during_cutover(mk_runner):
     install.save(install.location(runner.settings, "pending.json"), {})
     for verb, args in (
         ("db-migrate", ["patch.sql"]),
-        ("cert-renew", []),
+        ("cert", ["selfsigned"]),
         ("cert", ["install"]),
         ("waf", ["reload"]),
     ):
@@ -473,7 +474,7 @@ def test_restore_uses_recorded_pre_upgrade_target(cutover):
     s = runner.settings
     current = install.location(s, "release.json")
     installed = _record(s, "newer")
-    installed["snapshot"] = "a" * 64
+    installed.update(action="upgrade", snapshot="a" * 64)
     install.save(current, installed)
     install.save(install.location(s, "previous.json"), _record(s, "older"))
     assert install.begin_restore(runner, "a" * 64)
@@ -497,7 +498,7 @@ def test_waf_start_permission_lasts_for_one_restart(cutover):
         pytest.fail("WAF should stay closed")
     install.save(testing, {})
     with pytest.raises(OSError, match="restart failed"), install.edge_start(runner):
-        assert permit.is_file() and not testing.exists() and events == ["probe"]
+        assert permit.is_fifo() and not testing.exists() and events == ["probe"]
         raise OSError("restart failed")
     assert not permit.exists() and pending.exists()
 
@@ -635,3 +636,117 @@ def test_explicit_first_adoption_after_restore(cutover, monkeypatch, action):
     assert install.command(runner, action, []) == 0
     assert events.index("backup") < events.index("migrate")
     assert install.load(install.location(s, "release.json"))["snapshot"] == "b" * 64
+
+
+@pytest.mark.parametrize("requested,expected", [("a", "first"), ("b", "candidate")])
+def test_maintenance_keeps_the_predecessor_snapshot(cutover, monkeypatch, requested, expected):
+    runner, _, _, pending = cutover
+    s = runner.settings
+    active = install.location(s, "release.json")
+    install.save(active, _record(s, "first"))
+    assert install.command(runner, "upgrade", []) == 0
+    monkeypatch.setattr(install, "snapshot", lambda *_: "b" * 64)
+    assert install.command(runner, "db-apply-settings", []) == 0
+    state = install.load(active)
+    assert state["snapshot"] == "b" * 64
+    assert state["predecessor"]["snapshot"] == "a" * 64
+    assert install.begin_restore(runner, requested * 64)
+    assert install.load(pending)["images"]["carlos"] == expected
+
+
+@pytest.mark.parametrize("target", ["properties_file", "drugref_properties_file"])
+def test_external_save_during_replacement_survives(mk_settings, monkeypatch, target):
+    s = mk_settings("CARLOS_PROVINCE=on\n")
+    for path in (s.properties_file, s.drugref_properties_file):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("site=first\n")
+    changed = getattr(s, target)
+    original = release.atomic_write
+
+    def save(path, *args, **kwargs):
+        if path == changed:
+            path.write_text("site=edited\n")
+        original(path, *args, **kwargs)
+
+    monkeypatch.setattr(release, "atomic_write", save)
+    with pytest.raises(CtlError, match="changed during conversion"):
+        release.config_diff(s, apply=True)
+    assert changed.read_text() == "site=edited\n"
+    monkeypatch.setattr(release, "atomic_write", original)
+    release.config_diff(s, apply=True)
+    assert "site=edited\n" in changed.read_text()
+
+
+def test_waf_token_consumed_once_or_expires_on_controller_exit(cutover):
+    from carlos_ctl.pod_hooks import allow_waf
+
+    runner, _, _, pending = cutover
+    s = runner.settings
+    testing = install.location(s, "testing")
+    permit = s.run_secrets_dir / "start-waf"
+    assert allow_waf(pending, permit)
+    install.save(pending, {})
+    assert not allow_waf(pending, permit)
+    install.save(testing, {})
+    with install.edge_start(runner):
+        assert allow_waf(pending, permit)
+        assert not allow_waf(pending, permit)
+    install.save(testing, {})
+    with pytest.raises(CtlError, match="condition did not run"), install.edge_start(runner):
+        pass
+    # Model SIGKILL by closing the last descriptor without unlinking the pipe.
+    os.mkfifo(permit)
+    fd = os.open(permit, os.O_RDWR | os.O_NONBLOCK)
+    try:
+        os.write(fd, b"1")
+    finally:
+        os.close(fd)
+    assert permit.is_fifo() and not allow_waf(pending, permit)
+    permit.unlink()
+    permit.write_bytes(b"1")
+    assert not allow_waf(pending, permit)
+
+
+@pytest.mark.parametrize("no_restart", [False, True])
+def test_rotation_reloads_core_and_retry_only_syncs_reporting(mk_runner, monkeypatch, no_restart):
+    runner = mk_runner("CARLOS_PROVINCE=bc\n")
+    s = runner.settings
+    runner.script("podman", "ps", out=f"{s.app_pod}-db\n")
+    for path in (s.properties_file, s.drugref_properties_file):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("db_username=carlos\ndb_password=original\n")
+    install.save(install.location(s, "release.json"), _record(s, "active"))
+    events = []
+
+    def report(_runner, state, verb, **kwargs):
+        events.append(verb)
+        if verb == "sync-reporting" and events.count(verb) == 1:
+            raise CtlError("failed grant sync")
+
+    monkeypatch.setattr(install, "helper", report)
+    monkeypatch.setattr(install.secrets, "preflight_reseal", lambda *_: None)
+    monkeypatch.setattr(install.secrets, "need_db_password", lambda *_: "test-only")
+    monkeypatch.setattr(install.secrets, "bundle_available", lambda *_: True)
+    monkeypatch.setattr(install.secrets, "cmd_seal", lambda *_: events.append("seal") or 0)
+    monkeypatch.setattr(release, "check_images", lambda *_: None)
+    monkeypatch.setattr(install.dbops, "restart_app_and_waf", lambda *_: events.append("reload"))
+    args = ["--no-restart"] if no_restart else []
+    with pytest.raises(CtlError, match="db-sync-reporting"):
+        install.secrets._rotate_db(runner, args)
+    assert events == ["reporting", "seal", "sync-reporting"] + ([] if no_restart else ["reload"])
+    marker = s.conf_dir / ".db-provision-incomplete"
+    assert marker.exists()
+    files = (
+        s.properties_file,
+        s.drugref_properties_file,
+        s.exporter_mycnf_file,
+        s.conf_dir / "restic/backup-db.env",
+    )
+    rotated = [p.read_bytes() for p in files]
+    assert cli._dispatch("db-sync-reporting", [], runner) == 0
+    assert events[-1] == "sync-reporting" and events.count("reporting") == 1
+    assert not marker.exists() and [p.read_bytes() for p in files] == rotated
+    marker.write_text("credential-store rewrite in progress\n")
+    with pytest.raises(CtlError, match="core provisioning incomplete"):
+        cli._dispatch("db-sync-reporting", [], runner)
+    assert marker.exists()

@@ -50,6 +50,8 @@ Network={{ carlos_net_name }}
 Network={{ carlos_edge_net_name }}
 
 [Service]
+# Resealing restarts the secrets unit while Tomcat still needs these files.
+ExecStopPost=/usr/bin/python3 -I {{ carlos_ctl_lib_dir }}/carlos_ctl/pod_hooks.py app-stopped {{ carlos_app_pod }} {{ carlos_run_secrets_dir }}/runtime
 Restart=on-failure
 RestartSec=30
 # First start pulls the mariadb/exporter images.

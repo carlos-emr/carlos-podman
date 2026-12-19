@@ -7,6 +7,7 @@ import json
 import os
 import pwd
 import re
+import stat
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -24,6 +25,7 @@ WRITES = {
     "finish-install",
     "upgrade",
     "db-repair",
+    "db-sync-reporting",
     "db-apply-settings",
     "db-baseline",
     "demo-data",
@@ -199,6 +201,8 @@ def stop(runner: Runner, pod: str, unit: str) -> None:
         runner.podman_user(["pod", "rm", pod], check=True)
     elif status != 1:
         raise CtlError(f"could not verify whether {pod} is running")
+    if pod == runner.settings.app_pod:
+        lifecycle2.cleanup_stopped_app(runner)
 
 
 def wait_database(runner: Runner, timeout: float = 300) -> None:
@@ -248,6 +252,7 @@ def database(runner: Runner) -> None:
 def snapshot(runner: Runner) -> str:
     """A boot-grace skip returns zero. Require fresh stamps AND a real snapshot."""
     s = runner.settings
+    receipt = backup.MaintenanceBackup()
     for mode in ("full", "verify"):
         # The drill restores from the separate docs tier. Capture it during
         # the same maintenance window, even before the first hourly timer.
@@ -256,27 +261,14 @@ def snapshot(runner: Runner) -> str:
         stamp = s.emr_home / "backup" / f".last-{mode}-ok"
         before = stamp.stat().st_mtime_ns if stamp.exists() else -1
         if (
-            (
-                backup.cmd_backup(runner, [mode], require_source=True)
-                if mode == "verify"
-                else backup.cmd_backup(runner, [mode])
-            )
+            backup.cmd_backup(runner, [mode], require_source=mode == "verify", maintenance=receipt)
             or not stamp.exists()
             or stamp.stat().st_mtime_ns <= before
         ):
             raise CtlError(f"backup {mode} did not complete. No migration was attempted")
-    ctx = backup.BackupContext(runner)
-    try:
-        result = ctx.run_restic(
-            ["snapshots", "--latest", "1", "--host", ctx.snapshot_host, "--tag", "db", "--json"],
-            capture=True,
-        )
-        rows = json.loads(result.stdout) if not result.returncode else []
-        if len(rows) != 1 or not re.fullmatch("[a-f0-9]{64}", rows[0]["id"]):
+        if not re.fullmatch("[a-f0-9]{64}", receipt.snapshot_id):
             raise CtlError("unable to identify the recovery snapshot")
-        return str(rows[0]["id"])
-    finally:
-        ctx.close()
+    return receipt.snapshot_id
 
 
 def before_edge(runner: Runner) -> None:
@@ -309,11 +301,28 @@ def edge_start(runner: Runner) -> Iterator[None]:
     if not location(s, "testing").exists():
         raise CtlError("release has not reached the clinical checks")
     before_edge(runner)
+    # Authorization is one byte buffered by the kernel, never file contents.
+    # ExecCondition consumes it once. Even SIGKILL closes the controller's
+    # descriptor, so a leftover FIFO cannot authorize a subsequent start.
     permit = s.run_secrets_dir / "start-waf"
+    permit.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    permit.unlink(missing_ok=True)
+    os.mkfifo(permit, 0o600)
+    fd = os.open(permit, os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW)
     try:
-        atomic_write(permit, "", 0o644)
+        info = os.fstat(fd)
+        if not stat.S_ISFIFO(info.st_mode) or info.st_uid != os.geteuid():
+            raise CtlError("invalid WAF start pipe")
+        os.fchmod(fd, 0o644)
+        os.write(fd, b"1")
         yield
+        try:
+            if os.read(fd, 1):
+                raise CtlError("WAF start condition did not run. Reapply the Podman role")
+        except BlockingIOError:
+            pass  # the user unit consumed the only byte
     finally:
+        os.close(fd)
         permit.unlink(missing_ok=True)
 
 
@@ -322,6 +331,26 @@ def verify_identity(s: Settings, state: Dict[str, Any]) -> None:
         s
     ):
         raise CtlError("release province/database mismatch. Refusing to change clinical identity")
+
+
+_TARGET_FIELDS = ("images", "release", "schema", "province", "database")
+
+
+def predecessor(s: Settings, current: Dict[str, Any]) -> Dict[str, Any]:
+    """Keep the recovery point and its image set together across maintenance."""
+    if "predecessor" in current:
+        return dict(current["predecessor"])
+    # Older controllers stored the last operation's snapshot. Only a release
+    # switch could have taken that dump against the previous images.
+    previous = location(s, "previous.json")
+    if (
+        current.get("action") in ("upgrade", "rollback", "db-baseline")
+        and current.get("snapshot")
+        and previous.is_file()
+    ):
+        target = load(previous)
+        return {**{key: target[key] for key in _TARGET_FIELDS}, "snapshot": current["snapshot"]}
+    return {}
 
 
 def begin_restore(runner: Runner, snapshot_id: str) -> bool:
@@ -333,14 +362,13 @@ def begin_restore(runner: Runner, snapshot_id: str) -> bool:
         return False
     if current.is_file():
         target = load(current)
-        # The pre-upgrade snapshot recorded on a committed release belongs
-        # to its predecessor. A pending upgrade's snapshot belongs to current.
-        if target.get("snapshot") == snapshot_id and location(s, "previous.json").is_file():
-            target = load(location(s, "previous.json"))
+        prior = predecessor(s, target)
+        if prior.get("snapshot") == snapshot_id:
+            target = prior
     else:
         target = load(pending)
     verify_identity(s, target)
-    record = {key: target[key] for key in ("images", "release", "schema", "province", "database")}
+    record = {key: target[key] for key in _TARGET_FIELDS}
     record.update(
         controller=release.manifest()["release"],
         action="restore",
@@ -541,6 +569,16 @@ def cutover(runner: Runner, verb: str, args: List[str]) -> int:
             state["replaced"] = load(current)
             save(pending, state)
         replaced = state.pop("replaced", None)
+        if replaced:
+            # Save only one generation. A restore that switched images has
+            # no pre-change dump and must not inherit a stale association.
+            state["predecessor"] = (
+                {**{key: replaced[key] for key in _TARGET_FIELDS}, "snapshot": state["snapshot"]}
+                if state.get("snapshot")
+                else {}
+            )
+        elif current.exists():
+            state["predecessor"] = predecessor(s, load(current))
         state.update(phase="ready", demo=False)
         state.pop("args", None)
         save(current, state)
@@ -599,10 +637,14 @@ def command(runner: Runner, verb: str, args: List[str]) -> int:
         and not (verb == "install" and args == ["--demo"])
     ):
         raise CtlError(f"unexpected arguments to {verb}")
+    if verb == "db-sync-reporting":
+        return dbops.retry_reporting(runner)
     if verb == "release-status":
         for name in ("release.json", "pending.json", "previous.json"):
             if location(s, name).exists():
                 info = load(location(s, name))
+                if name == "release.json":
+                    info["predecessor_snapshot"] = predecessor(s, info).get("snapshot", "-")
                 print(
                     name,
                     *(
@@ -614,6 +656,7 @@ def command(runner: Runner, verb: str, args: List[str]) -> int:
                             "phase",
                             "snapshot",
                             "recovery_snapshot",
+                            "predecessor_snapshot",
                         )
                     ),
                 )

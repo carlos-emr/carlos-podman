@@ -1130,6 +1130,20 @@ def cmd_play(runner: Runner, args: List[str]) -> int:
     return 0
 
 
+def cleanup_stopped_app(runner: Runner) -> None:
+    """Use the same rootless cleanup for manual pod teardown as for Quadlet."""
+    s = runner.settings
+    runtime = s.run_secrets_dir / "runtime"
+    if not runtime.is_dir():
+        return
+    script = Path(__file__).with_name("pod_hooks.py")
+    runner.run([
+        "runuser", "-u", s.service_user, "--",
+        "env", f"XDG_RUNTIME_DIR=/run/user/{s.service_uid()}",
+        "/usr/bin/python3", "-I", str(script), "app-stopped", s.app_pod, str(runtime),
+    ], check=True)
+
+
 def cmd_down(runner: Runner, args: List[str]) -> int:
     s = runner.settings
     disable = False
@@ -1203,6 +1217,8 @@ def cmd_down(runner: Runner, args: List[str]) -> int:
                     if state not in ("Exited", "Stopped", "Dead"):
                         stop_failures.append(pod)
                 runner.podman_user(["pod", "rm", pod], quiet=True)
+        if not stop_failures:
+            cleanup_stopped_app(runner)
     if stop_failures:
         warn(
             f"down: {', '.join(stop_failures)} did NOT stop — containers may still be "
