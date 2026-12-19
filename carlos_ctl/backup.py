@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import json
 import os
 import re
 import secrets as pysecrets
@@ -35,6 +36,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, List, Optional, Tuple
 
@@ -944,7 +946,38 @@ def _reap_orphaned_stagings(ctx: BackupContext) -> None:
                 warn(f"reaped an orphaned restore scratch dir: {stale.name}")
 
 
-def cmd_backup(runner: Runner, args: List[str]) -> int:
+@dataclass
+class MaintenanceBackup:
+    """Pass the dump identity from the writer to the drill, independent of wall time."""
+
+    snapshot_id: str = ""
+
+    def record(self, ctx: BackupContext, output: str) -> None:
+        self.snapshot_id = ""
+        try:
+            messages = [json.loads(line) for line in output.splitlines() if line.strip()]
+            summaries = [m["snapshot_id"] for m in messages if m.get("message_type") == "summary"]
+            if len(summaries) != 1 or not re.fullmatch("[0-9a-f]{8,64}", summaries[0]):
+                raise ValueError
+            prefix = summaries[0]
+            # Some restic versions report a short ID. Resolve only this prefix,
+            # and require a unique snapshot of this instance's database.
+            result = ctx.run_restic(["snapshots", "--json", prefix], capture=True)
+            rows = json.loads(result.stdout) if not result.returncode else []
+            if len(rows) != 1:
+                raise ValueError
+            row = rows[0]
+            if (not re.fullmatch("[0-9a-f]{64}", row["id"]) or
+                    not row["id"].startswith(prefix) or row["hostname"] != ctx.snapshot_host or
+                    "db" not in row["tags"]):
+                raise ValueError
+            self.snapshot_id = row["id"]
+        except (ValueError, TypeError, AttributeError, KeyError, IndexError):
+            raise CtlError("cannot identify the database snapshot created by this backup") from None
+
+
+def cmd_backup(runner: Runner, args: List[str], *, require_source: bool = False,
+               maintenance: Optional[MaintenanceBackup] = None) -> int:
     mode = args[0] if args else "full"
     if mode not in ("full", "binlogs", "docs", "verify", "restore", "status"):
         raise CtlError(
@@ -1016,7 +1049,10 @@ def cmd_backup(runner: Runner, args: List[str]) -> int:
             # long, and holding the lock would queue the 15-minute timers
             # behind it, degrading the advertised RPO.
             ctx.unlock()
-            if not _verify_restore(ctx):
+            db_snapshot = maintenance.snapshot_id if maintenance is not None else "latest"
+            if maintenance is not None and not re.fullmatch("[0-9a-f]{64}", db_snapshot):
+                raise CtlError("missing maintenance database snapshot")
+            if not _verify_restore(ctx, require_source=require_source, db_snapshot=db_snapshot):
                 return 1
             # Success stamp for the freshness monitor: OnFailure only covers
             # drills that RUN and fail — a drill whose timer silently stops
@@ -1028,7 +1064,7 @@ def cmd_backup(runner: Runner, args: List[str]) -> int:
             if not _restore_pitr(ctx, args[1:]):
                 return 1
         else:
-            if not _full_backup(ctx):
+            if not _full_backup(ctx, maintenance=maintenance):
                 return 1
         log(f"Backup ({mode}) complete")
         return 0
@@ -1097,7 +1133,7 @@ def _stage_dr_env(s: Settings) -> None:
         )
 
 
-def _full_backup(ctx: BackupContext) -> bool:
+def _full_backup(ctx: BackupContext, *, maintenance: Optional[MaintenanceBackup] = None) -> bool:
     s = ctx.s
     # If we couldn't even determine the binlog state, do NOT take a dump
     # without a verified anchor and call it a success — fail so the alert
@@ -1257,13 +1293,16 @@ def _full_backup(ctx: BackupContext) -> bool:
                  "is empty; refusing to commit it as the nightly full")
             return False
         with open(dump_file, "rb") as df:
-            if ctx.run_restic(
-                ["backup", "--stdin", "--stdin-filename", "carlos-databases.sql",
-                 "--tag", "db"],
-                stdin=df,
-            ).returncode != 0:
+            args = ["backup", "--stdin", "--stdin-filename", "carlos-databases.sql",
+                    "--tag", "db"]
+            if maintenance is not None:
+                args.append("--json")
+            written = ctx.run_restic(args, stdin=df, capture=maintenance is not None)
+            if written.returncode != 0:
                 warn("restic backup of the db dump failed")
                 return False
+            if maintenance is not None:
+                maintenance.record(ctx, written.stdout or "")
     finally:
         with contextlib.suppress(OSError):
             dump_file.unlink()
@@ -1354,6 +1393,8 @@ def _pipe_filtered_dump(runner: Runner, dump_path: Path, podman_args: List[str],
     # the schema markers the filter keys on are plain ASCII either way.
     proc = subprocess.Popen(  # noqa: S603
         runner.podman_user_argv(podman_args),
+        # Match Runner.run's root-to-service-user boundary even from /root.
+        cwd="/",
         stdin=subprocess.PIPE, text=True, encoding="utf-8",
         errors="surrogateescape", env=full_env,
     )
@@ -1492,7 +1533,8 @@ def _snapshot_listing_count(ctx: BackupContext, tag: str, needle: str) -> int:
             ctx.restic_image,
             "ls", "latest", "--host", ctx.snapshot_host, "--tag", tag,
         ]),
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        # The service user may not be able to enter the operator's cwd.
+        cwd="/", stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
     )
     count = 0
     assert proc.stdout is not None  # noqa: S101 — Popen(stdout=PIPE) guarantees it
@@ -1521,7 +1563,25 @@ def _forget_own_tag(ctx: BackupContext, tag: str, keep: List[str]) -> None:
              f"tier rides on the nightly full (which hard-fails if it stays broken)")
 
 
-def _verify_restore(ctx: BackupContext) -> bool:
+def _drill_innodb_options(ctx: BackupContext, *, require_source: bool = False) -> List[str]:
+    """Restore wide provincial tables using the source server's row limits."""
+    probe = ctx.db_exec(
+        ["mariadb", f"-u{ctx.db_user}", "-BN", "-e",
+         "SELECT @@global.innodb_page_size, @@global.innodb_strict_mode"],
+        capture=True, quiet=True,
+    )
+    match = re.fullmatch(r"(4096|8192|16384|32768|65536)\s+([01])", (probe.stdout or "").strip())
+    if probe.returncode or not match:
+        if require_source:
+            raise CtlError("cannot verify live InnoDB settings for release maintenance")
+        # Keep standalone verification usable even when the source is offline.
+        warn("restore drill: live InnoDB settings unavailable, using image defaults")
+        return []
+    return [f"--innodb-page-size={match[1]}", f"--innodb-strict-mode={match[2]}"]
+
+
+def _verify_restore(ctx: BackupContext, *, require_source: bool = False,
+                    db_snapshot: str = "latest") -> bool:
     """Weekly restore drill: prove the latest db dump AND the binlog chain
     actually restore. `restic check` only validates repository integrity, not
     that the data loads. All restic reads are --host-scoped to THIS
@@ -1578,7 +1638,7 @@ def _verify_restore(ctx: BackupContext) -> bool:
     # (restore size x1.2 headroom for InnoDB overhead); best-effort — the
     # load failure below remains the backstop.
     cp_stats = ctx.run_restic(
-        ["stats", "latest", "--host", ctx.snapshot_host, "--tag", "db",
+        ["stats", db_snapshot, "--host", ctx.snapshot_host, "--tag", "db",
          "--mode", "restore-size", "--json"],
         capture=True, quiet=True,
     )
@@ -1590,7 +1650,7 @@ def _verify_restore(ctx: BackupContext) -> bool:
             tmpfs_mib = size_to_mib(ctx.verify_tmpfs_size)
             if total and tmpfs_mib and (total * 1.2) / (1024 * 1024) > tmpfs_mib:
                 warn(
-                    f"restore drill: the latest db snapshot restores to "
+                    f"restore drill: the selected db snapshot restores to "
                     f"~{total // (1024 * 1024)} MiB but VERIFY_TMPFS_SIZE is "
                     f"{ctx.verify_tmpfs_size} (~{tmpfs_mib} MiB) — the drill will start "
                     f"failing once the load outgrows the tmpfs. Raise VERIFY_TMPFS_SIZE "
@@ -1635,7 +1695,7 @@ def _verify_restore(ctx: BackupContext) -> bool:
              # ceiling (1G, sized for --hex-blob doubling) or a large INSERT
              # the LIVE server accepts would fail only here (false drill
              # failure).
-             "--max-allowed-packet=1G"],
+             "--max-allowed-packet=1G", *_drill_innodb_options(ctx, require_source=require_source)],
             env={"MARIADB_ROOT_PASSWORD": rootpw}, quiet=True,
         )
         if cp.returncode != 0:
@@ -1683,7 +1743,7 @@ def _verify_restore(ctx: BackupContext) -> bool:
         fd = os.open(sqlfile, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "wb") as f:
             cp = ctx.run_restic(
-                ["dump", "latest", "--host", ctx.snapshot_host, "--tag", "db",
+                ["dump", db_snapshot, "--host", ctx.snapshot_host, "--tag", "db",
                  "carlos-databases.sql"],
                 stdout=f,
             )
@@ -1997,10 +2057,14 @@ def _restore_pitr(ctx: BackupContext, argv: List[str]) -> bool:
             f"carlos.db_root_password"
         )
         return False
+    from . import install
+
+    pending = install.location(s, "pending.json").is_file()
+    managed_restore = pending or install.location(s, "release.json").is_file()
     names = runner.output(runner.podman_user_argv(["ps", "--format", "{{.Names}}"]))
     if f"{s.app_pod}-db" not in names.splitlines():
-        warn(f"restore: the {s.app_pod}-db container is not running — start the stack "
-             f"first ('carlos-ctl play')")
+        hint = "finish-install --database-only" if pending else "play"
+        warn(f"restore: the {s.app_pod}-db container is not running. Run carlos-ctl {hint}")
         return False
 
     # Stage the dump to a 0600 file and verify its footer before touching the
@@ -2131,11 +2195,11 @@ def _restore_pitr(ctx: BackupContext, argv: List[str]) -> bool:
             # command; pre-confirm/pre-stop refusals (dry-run, and live
             # restores with no final ship — edge case) leave the app
             # serving and need no hint.
-            down_hint = (
-                " The carlos/drugref containers are STOPPED (the EMR front door "
-                "is DOWN) — run 'carlos-ctl play' to bring the app back up."
-                if app_stopped else ""
-            )
+            down_hint = ""
+            if app_stopped:
+                down_hint = " The carlos/drugref containers are STOPPED. The EMR is DOWN. "
+                down_hint += ("Fix the failure and retry backup restore." if managed_restore else
+                              "Run 'carlos-ctl play' to bring the app back up.")
             if not anchor:
                 return []
             scratch = Path(tempfile.mkdtemp(prefix=".restore.", dir=str(ctx.backup_dir)))
@@ -2409,15 +2473,18 @@ def _restore_pitr(ctx: BackupContext, argv: List[str]) -> bool:
         # nothing can land in the active binlog during the confirmation
         # prompt or between the ship and the load. Stop only the carlos +
         # drugref containers — NOT the pod (the db is in the same pod and the
-        # restore needs it up). `carlos-ctl play` (the post-restore step
-        # below) brings them back.
+        # restore needs it up). Managed restores must pass acceptance again.
+        # Let Podman resolve both names now. Either writer may have appeared
+        # during confirmation. --ignore tolerates the DB-only maintenance pod.
         for app_ctr in (f"{s.app_pod}-carlos", f"{s.app_pod}-drugref"):
-            if app_ctr in names.splitlines():
-                log(f"restore: stopping {app_ctr} so it cannot write during the overwrite")
-                if not runner.ok(runner.podman_user_argv(["stop", "-t", "20", app_ctr])):
-                    warn(f"restore: could not stop {app_ctr} — it may write during the "
-                         f"restore; proceeding")
+            log(f"restore: stopping {app_ctr} if present before the overwrite")
+            if not runner.ok(runner.podman_user_argv(["stop", "-t", "20", "--ignore", app_ctr])):
+                if managed_restore:
+                    raise CtlError(f"restore: cannot stop {app_ctr}. Retry backup restore")
+                warn(f"restore: could not stop {app_ctr} — it may write during the "
+                     f"restore; proceeding")
 
+        unshipped = False
         # Final ship with the writers stopped: FLUSH BINARY LOGS + ship the
         # closed binlogs so the chain fetched next contains everything ever
         # committed, including writes made while the operator sat at the
@@ -2438,11 +2505,12 @@ def _restore_pitr(ctx: BackupContext, argv: List[str]) -> bool:
                         "the restored database (they exist only in the local, unshipped "
                         "binlogs). REFUSING before the live database is touched. The "
                         "carlos/drugref containers are STOPPED (the EMR front door is "
-                        "DOWN) — run 'carlos-ctl play' to bring the app back up, fix the "
-                        "repository access, and re-run; or re-run with "
+                        "DOWN). " + ("" if managed_restore else "Run 'carlos-ctl play'. ") +
+                        "Fix repository access and re-run, or re-run with "
                         "CARLOS_RESTORE_ACCEPT_UNSHIPPED=1 to accept the loss."
                     )
                     return False
+                unshipped = True
                 warn("restore: final ship FAILED — proceeding WITHOUT it "
                      "(CARLOS_RESTORE_ACCEPT_UNSHIPPED=1); writes since the last "
                      "successful ship are NOT in the replay chain")
@@ -2461,6 +2529,10 @@ def _restore_pitr(ctx: BackupContext, argv: List[str]) -> bool:
         # shape) — the live restore runs in anger on a possibly degraded
         # host, so it must not need 2x the dump in free space nor risk
         # leaking a second plaintext PHI file.
+        # A failed final ship or invalid replay chain leaves the DB untouched.
+        # Invalidate release acceptance only when the live load is about to start.
+        if managed_restore and not install.begin_restore(runner, snap):
+            raise CtlError("release state changed during restore")
         log("restore: loading the dump into the live database")
         if not _pipe_filtered_dump(
             runner, dump_file,
@@ -2476,8 +2548,8 @@ def _restore_pitr(ctx: BackupContext, argv: List[str]) -> bool:
             warn("restore: dump load FAILED — the dumped schemas were DROPPED and only "
                  "partially reloaded, and the carlos/drugref containers are STOPPED (the "
                  "EMR front door is DOWN). Fix the cause and re-run 'backup restore' — the "
-                 "load is idempotent (each schema is re-created from the dump); then "
-                 "'carlos-ctl play' brings the app back up.")
+                 "load is idempotent (each schema is re-created from the dump). "
+                 "Follow the restart instructions after a successful restore.")
             return False
 
         # Replay the PRE-VALIDATED chain (fetched and checked before the load).
@@ -2543,7 +2615,8 @@ def _restore_pitr(ctx: BackupContext, argv: List[str]) -> bool:
                      "front door is DOWN). Re-running 'backup restore' is safe (the load "
                      "re-creates each schema from the dump and the replay is never "
                      "re-binlogged); see README 'If the restore fails mid-flight' for the "
-                     "manual-replay fallback, then 'carlos-ctl play' brings the app back up.")
+                     "manual-replay fallback. Follow the restart instructions after a "
+                     "successful restore.")
                 return False
             log(f"restore: replayed {len(replay)} binlog(s)")
             if stop and not will_ship:
@@ -2577,8 +2650,19 @@ def _restore_pitr(ctx: BackupContext, argv: List[str]) -> bool:
             except OSError:
                 warn("restore: could not re-anchor the chain identity — the next binlog "
                      "ship may refuse until CARLOS_ACCEPT_NEW_BINLOG_IDENTITY=1 is set once")
-        log("restore complete — restart the app so it reconnects: carlos-ctl play")
-        if stop:
+        # A base-only load or accepted gap can abandon a timeline even if
+        # no explicit point-in-time bound was requested.
+        rewound = bool(stop) or not replay or unshipped
+        if managed_restore:
+            install.complete_restore(s, rewound=rewound)
+            log("Restore complete. Review release-status and run carlos-ctl finish-install "
+                "to validate the restored database and restart the matching release")
+        else:
+            log("restore complete — restart the app so it reconnects: carlos-ctl play")
+        if rewound and managed_restore:
+            warn("Recovery rewound the database. Finish-install requires a new full backup and "
+                 "restore drill before reopening the clinic.")
+        if stop and not managed_restore:
             # The local binlog chain still carries the DISCARDED timeline tail
             # (events past the stop instant, plus anything the abandoned
             # timeline wrote). A later restore-to-latest would replay that
@@ -2596,11 +2680,12 @@ def _restore_pitr(ctx: BackupContext, argv: List[str]) -> bool:
         # true DR rebuild those are only root. Point the operator at the
         # idempotent re-provisioner rather than leaving login failures to be
         # diagnosed from Tomcat stack traces.
-        log(
-            "NOTE: database ACCOUNTS/GRANTS are not part of the dump (system schemas are "
-            "excluded) — on a rebuilt host run 'carlos-ctl db-users' after play to "
-            "re-provision the least-privilege app/drugref/backup/exporter accounts"
-        )
+        if not managed_restore:
+            log(
+                "NOTE: database ACCOUNTS/GRANTS are not part of the dump (system schemas are "
+                "excluded) — on a rebuilt host run 'carlos-ctl db-users' after play to "
+                "re-provision the least-privilege app/drugref/backup/exporter accounts"
+            )
         return True
     finally:
         with contextlib.suppress(OSError):

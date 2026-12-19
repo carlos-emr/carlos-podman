@@ -373,11 +373,8 @@ carlos_tomcat_truststore_password: ""
 # ON and BC are the provinces CARLOS implements billing for.
 carlos_billing_province: "ON"
 # --- clinical/data-behavior knobs (opt-in; defaults preserve upstream) -------------
-# Allergy checking at prescribe time. 'no' is the inherited OSCAR default —
-# the EMR does NOT check new prescriptions against recorded allergies.
-# Sites SHOULD evaluate 'yes'; kept opt-in because flipping clinical-workflow
-# behavior on an upgrade is its own risk (README: "Clinical-safety toggles").
-carlos_rx_allergy_checking: "no"
+# Match the packaged CARLOS default on new installs. Retain explicit site settings.
+carlos_rx_allergy_checking: "yes"
 
 # Browser (headless Chromium) eForm->PDF renderer. 'off' skips the app's
 # boot-time browser-launch probe — the shipped image carries no Chromium, so

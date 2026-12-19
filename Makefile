@@ -26,3 +26,12 @@ db-migrate-int:
 	sudo tests/db-migrate-integration.sh
 
 check: lint type test e2e ansible-checks
+
+.PHONY: parity-check install-integration upgrade-integration restore-integration clinical-integration
+PROVINCE ?= on
+parity-check:
+	pytest -q tests/unit/test_release.py tests/unit/test_waf_conf.py
+
+# Run on disposable Linux hosts with a rootless Podman user.
+install-integration upgrade-integration restore-integration clinical-integration:
+	sudo python3 tests/parity/integration.py $(PROVINCE) --suite $(@:-integration=)

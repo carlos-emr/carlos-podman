@@ -1,0 +1,14 @@
+{
+  "release": "2026.08.0-beta10",
+  "source": "e82bfe3876f40800581c57d28b88adc8f1498d55",
+  "on": {
+    "sha256": "abdf8f64e9b41b6b5342df15595b52844cca5743763c55f17aa0c2ad11b781e8",
+    "rows": 1007,
+    "history": 101
+  },
+  "bc": {
+    "sha256": "0c513d1efe87d0a5a7cbf45e4fba7ffb70432c54a2adf24e2bb2b9cc858d5a4b",
+    "rows": 1071,
+    "history": 99
+  }
+}

@@ -111,9 +111,9 @@ spec:
           mountPath: /backup/mariadb-hot
         - name: vmagent-data
           mountPath: /vmagent-data
-        - name: db-tmp
+        - name: {{ carlos_instance }}-db-tmp
           mountPath: /db-tmp
-        - name: db-secure-files
+        - name: {{ carlos_instance }}-db-secure-files
           mountPath: /var/lib/mysql-files
         - name: guard-flags
           mountPath: /guard
@@ -121,7 +121,7 @@ spec:
 
     # The root-only setup for the fully-non-root CARLOS/DrugRef containers: read
     # the mode-0600 base properties + optional TPM-sealed fragment and assemble
-    # the effective config into a tmpfs emptyDir (chowned to uid 10001, which the
+    # the effective config into a shared /run directory (chowned to uid 10001, which the
     # app container reads), and chown the writable hostPath mounts. Doing this in
     # an initContainer (not a root entrypoint) is what lets the app containers run
     # runAsNonRoot with all capabilities dropped. CHOWN is the only capability
@@ -134,7 +134,7 @@ spec:
     # is pinned by a run-tests.sh assertion; keep it in both init containers.
     - name: carlos-init
       image: "{{ carlos_image }}"
-      command: ["bash", "-c", "set -e; umask 077; { cat /config-base/carlos.properties; cat /run/app-secrets/carlos-db.properties 2>/dev/null || true; } >/run/carlos-config/carlos.properties; chown 10001:10001 /run/carlos-config/carlos.properties; if [ \"$(grep '^db_password=' /run/carlos-config/carlos.properties | tail -1)\" = 'db_password=__SEALED__' ]; then echo 'FATAL: db_password is __SEALED__ with no unsealed fragment - the secrets service failed to render (TPM/Secure-Boot change?); refusing to start on a broken credential' >&2; exit 1; fi; for d in /usr/local/tomcat/logs /var/lib/CarlosDocument; do [ $(stat -c %u $d) = 10001 ] || chown -R 10001:10001 $d; done; chown 10001:10001 /tomcat-work /tomcat-temp /tomcat-tmp"]
+      command: ["bash", "-c", "set -e; umask 077; rm -f /run/carlos-config/carlos.properties; { cat /config-base/carlos.properties; cat /run/app-secrets/carlos-db.properties 2>/dev/null || true; } >/run/carlos-config/carlos.properties; chown 10001:10001 /run/carlos-config/carlos.properties; if [ \"$(grep '^db_password=' /run/carlos-config/carlos.properties | tail -1)\" = 'db_password=__SEALED__' ]; then echo 'FATAL: db_password is __SEALED__ with no unsealed fragment - the secrets service failed to render (TPM/Secure-Boot change?); refusing to start on a broken credential' >&2; exit 1; fi; for d in /usr/local/tomcat/logs /var/lib/CarlosDocument; do [ $(stat -c %u $d) = 10001 ] || chown -R 10001:10001 $d; done; chown 10001:10001 /tomcat-work /tomcat-temp /tomcat-tmp"]
       securityContext:
         runAsUser: 0
         allowPrivilegeEscalation: false
@@ -164,16 +164,16 @@ spec:
           mountPath: /var/lib/CarlosDocument
         # Fresh emptyDirs each start — chowned so the read-only-root carlos
         # container (uid 10001) can write JSP-compile output and temp files.
-        - name: carlos-work
+        - name: {{ carlos_instance }}-carlos-work
           mountPath: /tomcat-work
-        - name: carlos-temp
+        - name: {{ carlos_instance }}-carlos-temp
           mountPath: /tomcat-temp
-        - name: carlos-tmp
+        - name: {{ carlos_instance }}-carlos-tmp
           mountPath: /tomcat-tmp
 
     # In-pod TLS material for the WAF->Tomcat hop: a fresh SELF-SIGNED cert
-    # + PKCS12 keystore generated into the tomcat-tls tmpfs emptyDir on every
-    # pod start (RAM-only; dies with the pod, so there is no rotation story
+    # + PKCS12 keystore generated into the tomcat-tls shared /run directory on every
+    # pod start (RAM-only and replaced on every start
     # to own). Tomcat's 8443 connector (conf/tomcat/server.xml) serves it and
     # the WAF proxies to https://{{ carlos_app_pod }}:8443 with PROXY_SSL=on — the
     # cross-pod edge-network segment carries no plaintext PHI. The -passout
@@ -187,7 +187,7 @@ spec:
       # chmod needs fsuid==owner (no CAP_FOWNER add-back) — once the file is
       # chowned to 10001, a root chmod EPERMs, set -e kills this init, and
       # the whole app pod never starts.
-      command: ["bash", "-c", "set -e; umask 077; openssl req -x509 -newkey rsa:2048 -days 3650 -nodes -subj '/CN={{ carlos_app_pod }}' -addext 'subjectAltName=DNS:{{ carlos_app_pod }},DNS:{{ carlos_app_pod }}-carlos' -keyout /run/tomcat-tls/key.pem -out /run/tomcat-tls/cert.pem 2>/dev/null; openssl pkcs12 -export -in /run/tomcat-tls/cert.pem -inkey /run/tomcat-tls/key.pem -name tomcat -passout pass:carlos-in-pod-tls -out /run/tomcat-tls/keystore.p12; rm -f /run/tomcat-tls/key.pem /run/tomcat-tls/cert.pem; chmod 0400 /run/tomcat-tls/keystore.p12; chown 10001:10001 /run/tomcat-tls/keystore.p12"]
+      command: ["bash", "-c", "set -e; umask 077; rm -f /run/tomcat-tls/keystore.p12; openssl req -x509 -newkey rsa:2048 -days 3650 -nodes -subj '/CN={{ carlos_app_pod }}' -addext 'subjectAltName=DNS:{{ carlos_app_pod }},DNS:{{ carlos_app_pod }}-carlos' -keyout /run/tomcat-tls/key.pem -out /run/tomcat-tls/cert.pem 2>/dev/null; openssl pkcs12 -export -in /run/tomcat-tls/cert.pem -inkey /run/tomcat-tls/key.pem -name tomcat -passout pass:carlos-in-pod-tls -out /run/tomcat-tls/keystore.p12; rm -f /run/tomcat-tls/key.pem /run/tomcat-tls/cert.pem; chmod 0400 /run/tomcat-tls/keystore.p12; chown 10001:10001 /run/tomcat-tls/keystore.p12"]
       securityContext:
         runAsUser: 0
         allowPrivilegeEscalation: false
@@ -207,7 +207,7 @@ spec:
 
     - name: drugref-init
       image: "{{ carlos_drugref_image }}"
-      command: ["bash", "-c", "set -e; umask 077; { cat /config-base/drugref2.properties; cat /run/app-secrets/drugref-db.properties 2>/dev/null || true; } >/run/drugref-config/drugref2.properties; chown 10001:10001 /run/drugref-config/drugref2.properties; if [ \"$(grep '^db_password=' /run/drugref-config/drugref2.properties | tail -1)\" = 'db_password=__SEALED__' ]; then echo 'FATAL: drugref db_password is __SEALED__ with no unsealed fragment - the secrets service failed to render; refusing to start on a broken credential' >&2; exit 1; fi; chown 10001:10001 /tomcat-work /tomcat-temp /tomcat-tmp"]
+      command: ["bash", "-c", "set -e; umask 077; rm -f /run/drugref-config/drugref2.properties; { cat /config-base/drugref2.properties; cat /run/app-secrets/drugref-db.properties 2>/dev/null || true; } >/run/drugref-config/drugref2.properties; chown 10001:10001 /run/drugref-config/drugref2.properties; if [ \"$(grep '^db_password=' /run/drugref-config/drugref2.properties | tail -1)\" = 'db_password=__SEALED__' ]; then echo 'FATAL: drugref db_password is __SEALED__ with no unsealed fragment - the secrets service failed to render; refusing to start on a broken credential' >&2; exit 1; fi; chown 10001:10001 /tomcat-work /tomcat-temp /tomcat-tmp"]
       securityContext:
         runAsUser: 0
         allowPrivilegeEscalation: false
@@ -233,11 +233,11 @@ spec:
           mountPath: /run/drugref-config
         # Fresh emptyDirs each start — chowned for the read-only-root drugref
         # container (uid 10001).
-        - name: drugref-work
+        - name: {{ carlos_instance }}-drugref-work
           mountPath: /tomcat-work
-        - name: drugref-temp
+        - name: {{ carlos_instance }}-drugref-temp
           mountPath: /tomcat-temp
-        - name: drugref-tmp
+        - name: {{ carlos_instance }}-drugref-tmp
           mountPath: /tomcat-tmp
   containers:
     # MariaDB. Default image entrypoint (mariadbd); its stdout/stderr flow to
@@ -378,13 +378,13 @@ spec:
         # db-init; sized by the host filesystem (monitored by carlos-monitor).
         # Mounted at /db-tmp (with args --tmpdir=/db-tmp above), NOT at /tmp —
         # see the shadowing note on the container's args.
-        - name: db-tmp
+        - name: {{ carlos_instance }}-db-tmp
           mountPath: /db-tmp
         # secure_file_priv target (zz-carlos.cnf): SQL file I/O (INTO OUTFILE /
         # LOAD_FILE / LOAD DATA) is confined to this throwaway emptyDir — and
         # it must exist writable under the read-only root. Chowned 999 by
         # db-init.
-        - name: db-secure-files
+        - name: {{ carlos_instance }}-db-secure-files
           mountPath: /var/lib/mysql-files
 
     # NOTE: host-metrics node-exporter now runs in the OBSERVABILITY pod
@@ -503,7 +503,7 @@ spec:
     # Runs FULLY NON-ROOT (uid 10001) from PID 1 — no root entrypoint. The
     # `drugref-init` initContainer (root) assembles the effective properties
     # (mounted base + optional TPM-sealed fragment, Java last-one-wins) into the
-    # `drugref-config` tmpfs emptyDir and chowns it to 10001; DrugRef resolves
+    # `drugref-config` shared /run directory and chowns it to 10001; DrugRef resolves
     # its config as ${user.home}/drugref2.properties and the image bakes
     # /home/drugref/drugref2.properties -> /run/drugref-config/drugref2.properties,
     # so this container just starts Tomcat. tini is PID 1 (reaps/forwards signals).
@@ -613,13 +613,13 @@ spec:
           readOnly: true
         # Writable Tomcat scratch (JSP compilation, temp files) — the root
         # filesystem is read-only. Chowned 10001 by drugref-init.
-        - name: drugref-work
+        - name: {{ carlos_instance }}-drugref-work
           mountPath: /usr/local/tomcat/work
-        - name: drugref-temp
+        - name: {{ carlos_instance }}-drugref-temp
           mountPath: /usr/local/tomcat/temp
         # NOT /tmp — the auto-tmpfs shadow hazard; TMPDIR/-Djava.io.tmpdir
         # point here (see the securityContext note).
-        - name: drugref-tmp
+        - name: {{ carlos_instance }}-drugref-tmp
           mountPath: /drugref-tmp
 
     # CARLOS webapp on Tomcat 11 / JDK 25. The WAR is baked into the image
@@ -631,7 +631,7 @@ spec:
     # Runs FULLY NON-ROOT (uid 10001) from PID 1 — no root entrypoint. The
     # `carlos-init` initContainer (root) does the two things that need root:
     # assemble the mode-0600 base properties + optional TPM-sealed fragment into
-    # the `carlos-config` tmpfs emptyDir (chowned to 10001, read here via
+    # the `carlos-config` shared /run directory (chowned to 10001, read here via
     # -Dcarlos_override_properties), and chown the writable hostPath mounts
     # (logs, CarlosDocument) to 10001. This container then just starts Tomcat;
     # tini is PID 1 (reaps orphans, forwards podman's SIGTERM for graceful stop).
@@ -773,13 +773,13 @@ spec:
         # Writable Tomcat scratch — the root filesystem is read-only. work/
         # holds the compiled-JSP cache (rebuilt on pod replace; first render
         # of a page recompiles); chowned 10001 by carlos-init.
-        - name: carlos-work
+        - name: {{ carlos_instance }}-carlos-work
           mountPath: /usr/local/tomcat/work
-        - name: carlos-temp
+        - name: {{ carlos_instance }}-carlos-temp
           mountPath: /usr/local/tomcat/temp
         # NOT /tmp — the auto-tmpfs shadow hazard; TMPDIR/-Djava.io.tmpdir
         # point here (see the securityContext note).
-        - name: carlos-tmp
+        - name: {{ carlos_instance }}-carlos-tmp
           mountPath: /carlos-tmp
         # PKCS12 keystore for the 8443 TLS connector (generated by tls-init).
         - name: tomcat-tls
@@ -835,19 +835,23 @@ spec:
 
     # --- assembled app config: an *-init initContainer writes the effective
     #     properties (base + optional sealed fragment) here; the app container
-    #     reads it read-only. medium: Memory => tmpfs, so the db password lives
-    #     in RAM only, never on the container overlay (as /dev/shm did before) ---
+    #     reads it read-only. Podman gives each container a
+    #     private tmpfs for medium: Memory. Share these files via the existing
+    #     0700 per-instance /run tmpfs across init and runtime containers. ---
     - name: carlos-config
-      emptyDir:
-        medium: Memory
+      hostPath:
+        path: {{ carlos_run_secrets_dir }}/runtime/carlos-config
+        type: DirectoryOrCreate
     - name: drugref-config
-      emptyDir:
-        medium: Memory
+      hostPath:
+        path: {{ carlos_run_secrets_dir }}/runtime/drugref-config
+        type: DirectoryOrCreate
     # In-pod TLS keystore for the WAF hop (written by tls-init, served by
     # Tomcat's 8443 connector). RAM tmpfs: the private key never touches disk.
     - name: tomcat-tls
-      emptyDir:
-        medium: Memory
+      hostPath:
+        path: {{ carlos_run_secrets_dir }}/runtime/tomcat-tls
+        type: DirectoryOrCreate
 
     - name: vmagent-data
       hostPath:
@@ -857,22 +861,22 @@ spec:
     # --- writable scratch for the read-only-root containers (DISK-backed
     #     emptyDirs on purpose: JSP-compile caches and MariaDB tmp spill can
     #     be large; RAM tmpfs would count against the pods' memory limits) ---
-    - name: carlos-work
+    - name: {{ carlos_instance }}-carlos-work
       emptyDir: {}
-    - name: carlos-temp
+    - name: {{ carlos_instance }}-carlos-temp
       emptyDir: {}
-    - name: carlos-tmp
+    - name: {{ carlos_instance }}-carlos-tmp
       emptyDir: {}
-    - name: drugref-work
+    - name: {{ carlos_instance }}-drugref-work
       emptyDir: {}
-    - name: drugref-temp
+    - name: {{ carlos_instance }}-drugref-temp
       emptyDir: {}
-    - name: drugref-tmp
+    - name: {{ carlos_instance }}-drugref-tmp
       emptyDir: {}
-    - name: db-tmp
+    - name: {{ carlos_instance }}-db-tmp
       emptyDir: {}
     # secure_file_priv confinement dir for SQL file I/O (see the db container).
-    - name: db-secure-files
+    - name: {{ carlos_instance }}-db-secure-files
       emptyDir: {}
     # The bootstrap-time MariaDB root-password HASH, mounted as a file for
     # the official image's MARIADB_ROOT_PASSWORD_HASH_FILE (file_env) — never

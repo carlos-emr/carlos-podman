@@ -225,6 +225,7 @@ server {
     # terminator. limit_conn bounds how many slow-drip credential POSTs one
     # address can hold open.
     location ~* "^/carlos(;[^/]*)?/(login|forcepasswordreset|mfa(;[^/]*)?/loginMfa)[^/]*$" {
+        client_max_body_size 16k;
         limit_req zone=carlos_login burst=20 nodelay;
         limit_conn carlos_login_conn 12;
         proxy_pass ${BACKEND};
@@ -237,6 +238,7 @@ server {
     # clinic's browsers often share one egress address, and a connection slot
     # is held for the life of the request.
     location ~* "^/carlos(;[^/]*)?/ws(;[^/]*)?/(LoginService|oauth(;[^/]*)?/(initiate|token))\b" {
+        client_max_body_size 16k;
         limit_req zone=carlos_wsauth burst=20 nodelay;
         limit_conn carlos_wsauth_conn 12;
         proxy_pass ${BACKEND};
@@ -279,6 +281,7 @@ server {
     # /ws blocks on purpose: it is the catch-all for the prefix.
     location ~* "^/carlos(;[^/]*)?/ws(;[^/]*)?(/|$)" {
         limit_req zone=carlos_wssoap burst=40 nodelay;
+        limit_conn carlos_wssoap_conn 24;
         proxy_pass ${BACKEND};
     }
 

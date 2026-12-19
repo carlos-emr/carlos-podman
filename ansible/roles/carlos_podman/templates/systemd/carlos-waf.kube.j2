@@ -10,6 +10,8 @@
 # No OnFailure={{ carlos_instance }}-alert@ — a user unit cannot trigger a system template
 # (the monitor's 15-min systemctl --user is-active check covers pod failure).
 [Unit]
+ConditionPathExists=!{{ carlos_emr_home }}/container/guard/testing
+ConditionPathExists=!{{ carlos_emr_home }}/container/guard/maintenance
 Description=CARLOS EMR edge pod (ModSecurity WAF)
 # network-online.target rarely exists in a `systemd --user` manager; when it
 # is absent these two lines are inert (missing Wants=/After= are ignored). A
@@ -39,6 +41,8 @@ LogDriver=journald
 Network={{ carlos_edge_net_name }}
 
 [Service]
+# A pending release needs one live authorization from the cutover controller.
+ExecCondition=/usr/bin/python3 -I {{ carlos_ctl_lib_dir }}/carlos_ctl/pod_hooks.py waf-start {{ carlos_emr_home }}/container/guard/pending.json {{ carlos_run_secrets_dir }}/start-waf
 Restart=on-failure
 RestartSec=30
 # First start pulls the waf image.

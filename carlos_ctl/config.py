@@ -72,6 +72,7 @@ _DEFAULTS: Dict[str, str] = {
     # an operator who sets this back to `oscar` keeps that name forever.
     "CARLOS_DB_NAME": "carlos",
     "SERVER_NAME": "emr.example.ca",
+    "CARLOS_PROVINCE": "",
     "CARLOS_IMAGE": "localhost/carlos-app:latest",
     "DRUGREF_IMAGE": "localhost/carlos-drugref:latest",
     "DB_IMAGE": "docker.io/library/mariadb:11.4.12@sha256:a794d9eb009e20de605858a11f32f63b4075cbd197c650436f0e3b457e4caed7",

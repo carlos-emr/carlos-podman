@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import ipaddress
 import os
 import pwd
 import re
@@ -76,9 +77,26 @@ def _cert_is_self_issued_for(runner: Runner, cert: Path, server: str) -> bool:
     return re.search(rf"(?:^|[,/])CN={re.escape(server)}(?:[,/]|$)", stripped) is not None
 
 
+def _legacy_ip_san(runner: Runner, cert: Path, server: str) -> bool:
+    """Identify the old generated DNS-literal plus bind-address SAN pair."""
+    cp = runner.run(
+        ["openssl", "x509", "-in", str(cert), "-noout", "-ext", "subjectAltName"],
+        capture=True, quiet=True,
+    )
+    if cp.returncode:
+        return False
+    entries = "".join(cp.stdout.splitlines()[1:]).strip()
+    match = re.fullmatch(rf"DNS:{re.escape(server)},\s*IP Address:([0-9A-Fa-f:.]+)", entries)
+    if not match:
+        return False
+    try:
+        return ipaddress.ip_address(match[1]) != ipaddress.ip_address(server)
+    except ValueError:
+        return False
+
+
 def ensure_selfsigned_cert(runner: Runner) -> bool:
-    """Generate the self-signed pair when absent (or expired AND self-issued
-    for this SERVER_NAME). Returns True when a new pair was written. The
+    """Generate or repair the instance self-signed pair. The
     key lands 0640 / cert 0644, service-user-owned — waf-init and obs-init
     (container root == the service user) copy them out of the 0700 dir."""
     s = runner.settings
@@ -98,20 +116,26 @@ def ensure_selfsigned_cert(runner: Runner) -> bool:
             f"over it. Restore the missing file, or delete {present.name} to let "
             f"selfsigned mode regenerate a complete pair."
         )
-    have_both = fullchain.is_file() and privkey.is_file()
-    if have_both:
-        # Regenerate only an EXPIRED cert that is provably ours.
-        if runner.ok(["openssl", "x509", "-checkend", "0", "-noout",
-                      "-in", str(fullchain)]):
+    server = s.get("SERVER_NAME") or "localhost"
+    bind = s.get("BIND_IP") or "127.0.0.1"
+    try:
+        server_ip = ipaddress.ip_address(server)
+    except ValueError:
+        server_ip = None
+    san = f"DNS:{server},IP:{bind}"
+    if server_ip is not None:
+        san = f"IP:{server_ip}"
+        if server_ip != ipaddress.ip_address(bind):
+            san += f",IP:{bind}"
+    if fullchain.is_file() and privkey.is_file():
+        valid = runner.ok(["openssl", "x509", "-checkend", "0", "-noout",
+                           "-in", str(fullchain)])
+        if valid and (server_ip is None or not _legacy_ip_san(runner, fullchain, server)):
             return False
         if not _cert_is_self_issued_for(runner, fullchain, s.get("SERVER_NAME")):
-            warn(
-                f"the TLS cert at {fullchain} is EXPIRED but operator-placed "
-                f"(not our self-signed) — refusing to overwrite it; renew it "
-                f"yourself or switch CARLOS_TLS_MODE"
-            )
+            warn(f"refusing to replace the operator TLS certificate at {fullchain}")
             return False
-        log("selfsigned TLS mode: regenerating the expired self-signed pair")
+        log("selfsigned TLS mode: renewing an expired or legacy IP certificate")
     else:
         # (The half-pair case cannot reach here — the XOR guard above already
         # raised on it. A previous elif re-encoded that case with a WEAKER
@@ -122,12 +146,11 @@ def ensure_selfsigned_cert(runner: Runner) -> bool:
     certs.mkdir(parents=True, exist_ok=True)
     with contextlib.suppress(OSError):
         certs.chmod(0o700)
-    server = s.get("SERVER_NAME") or "localhost"
     cp = runner.run([
         "openssl", "req", "-x509", "-newkey", "rsa:2048",
         "-days", str(_SELF_SIGNED_DAYS), "-nodes",
         "-subj", f"/CN={server}",
-        "-addext", f"subjectAltName=DNS:{server},IP:{s.get('BIND_IP') or '127.0.0.1'}",
+        "-addext", f"subjectAltName={san}",
         "-keyout", str(privkey), "-out", str(fullchain),
     ], quiet=True)
     if cp.returncode != 0:
@@ -180,9 +203,16 @@ def _restart_cert_consumers(runner: Runner) -> list:
         if label.startswith("obs") and not s.obs_enabled:
             continue
         if not runner.systemd_running():
-            warn(f"systemctl not available — cannot restart the {label} pod; it "
-                 f"still serves the OLD cert")
-            failed.append(unit)
+            network, spec = (
+                (s.edge_net_name, s.rendered_waf_yaml) if label == "waf"
+                else (s.net_name, s.rendered_obs_yaml)
+            )
+            if not spec.is_file() or runner.podman_user([
+                "kube", "play", "--replace", "--network", network, "--log-driver",
+                "journald", str(spec)
+            ]).returncode:
+                warn(f"could not re-create the {label} pod with the new certificate")
+                failed.append(unit)
             continue
         if not runner.ok(runner.systemctl_user_argv(["restart", unit])):
             warn(f"could not restart {unit} — the {label} still serves the OLD cert")
@@ -248,7 +278,17 @@ def cmd_cert_renew(runner: Runner) -> int:
             f"{installed} is UNCHANGED; inspect {acme_etc}/live/"
         )
     marker = cert_restart_marker(runner)
-    if after == before and after == _sha256_file(installed):
+    # A failed cutover may need this pair before play can resume. Only the
+    # successful play path may start consumers and clear the restart marker.
+    pending = (s.emr_home / "container/guard/pending.json").exists()
+    key_digest = _sha256_file(live_key)
+    if not key_digest:
+        raise CtlError("certbot returned no readable private key. The installed pair is unchanged")
+    if (after == before and after == _sha256_file(installed)
+            and key_digest == _sha256_file(certs / "privkey.pem")):
+        if pending:
+            log("ACME pair ready. Consumer restarts deferred to finish-install")
+            return 0
         if marker.is_file():
             # A prior run installed this cert but could not restart the
             # consumers — the cert being "not due" must NOT skip the retry,
@@ -294,6 +334,11 @@ def cmd_cert_renew(runner: Runner) -> int:
     os.replace(new_key, certs / "privkey.pem")
     os.replace(new_chain, certs / "fullchain.pem")
     _chown_service_user(runner, certs / "fullchain.pem", certs / "privkey.pem")
+    if pending:
+        marker.write_text("deferred to finish-install\n")
+        marker.chmod(0o644)
+        log("ACME pair installed. Consumer restarts deferred to finish-install")
+        return 0
     # Restart ONLY the two cert consumers; the app pod is untouched. A failed
     # restart must be LOUD: write the retry marker and exit
     # nonzero so the unit's OnFailure pages — warning and returning 0 left

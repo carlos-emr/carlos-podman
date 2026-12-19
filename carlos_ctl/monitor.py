@@ -881,6 +881,16 @@ def _run_monitor(runner: Runner) -> int:
                 quiet=True,
             )
     else:
+        with m.isolated("release"):
+            from . import install
+            if install.location(s, "pending.json").exists():
+                m.alert("Release maintenance incomplete. Inspect carlos-ctl release-status",
+                        "release-pending")
+            elif install.location(s, "release.json").exists():
+                if not runner.ok(runner.podman_user_argv(
+                    ["healthcheck", "run", f"{s.app_pod}-renderer"]
+                )):
+                    m.alert("Renderer health check failed", "renderer-down")
         with m.isolated("liveness"):
             _check_liveness(m)
         with m.isolated("front-door"):

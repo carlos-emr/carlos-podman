@@ -118,6 +118,8 @@
     - waf/nginx-limits.conf
     - waf/nginx-headers.conf
     - waf/REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf
+    - waf/REQUEST-900-CARLOS-CLINICAL.conf
+    - waf/RESPONSE-999-CARLOS-CLINICAL.conf
     - waf/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf
   register: _carlos_waf_mount_lstat
   check_mode: false

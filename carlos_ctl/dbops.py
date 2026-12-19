@@ -18,12 +18,13 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import List, Tuple
+from typing import Dict, List, Tuple
 
-from .config import Settings
+from .config import Settings, parse_env_file
 from .runner import Runner
 from .util import (
     CtlError,
+    atomic_write,
     chown_to_service_user,
     first_match,
     log,
@@ -80,8 +81,8 @@ CREATE USER IF NOT EXISTS 'exporter'@'localhost' IDENTIFIED BY '{exporter}';
 CREATE USER IF NOT EXISTS 'exporter'@'127.0.0.1' IDENTIFIED BY '{exporter}';
 ALTER USER 'exporter'@'localhost' IDENTIFIED BY '{exporter}';
 ALTER USER 'exporter'@'127.0.0.1' IDENTIFIED BY '{exporter}';
-GRANT PROCESS, REPLICATION CLIENT ON *.* TO 'exporter'@'localhost';
-GRANT PROCESS, REPLICATION CLIENT ON *.* TO 'exporter'@'127.0.0.1';
+GRANT PROCESS, REPLICATION CLIENT, REPLICA MONITOR ON *.* TO 'exporter'@'localhost';
+GRANT PROCESS, REPLICATION CLIENT, REPLICA MONITOR ON *.* TO 'exporter'@'127.0.0.1';
 GRANT SELECT ON `performance_schema`.* TO 'exporter'@'localhost';
 GRANT SELECT ON `performance_schema`.* TO 'exporter'@'127.0.0.1';
 -- mysql_secure_installation-equivalent hygiene (finding C24): the official
@@ -128,6 +129,143 @@ def require_provisioning_prereqs(runner: Runner) -> None:
         )
 
 
+class ReportingError(CtlError):
+    """Core account files are ready to use even though reporting needs a retry."""
+
+
+_REPORTING_PENDING = "core credentials ready, reporting pending\n"
+
+
+def retry_reporting(runner: Runner) -> int:
+    from . import install, release
+
+    s = runner.settings
+    if install.location(s, "pending.json").exists():
+        raise CtlError("finish the pending release before synchronizing reporting")
+    active = install.load(install.location(s, "release.json"))
+    install.verify_identity(s, active)
+    release.check_images(runner, active["images"])
+    marker = s.conf_dir / ".db-provision-incomplete"
+    if marker.exists() and marker.read_text() != _REPORTING_PENDING:
+        raise CtlError("core provisioning incomplete. Reconcile the core accounts first")
+    runner.require_db_running()
+    install.helper(runner, active, "sync-reporting")
+    marker.unlink(missing_ok=True)
+    return 0
+
+
+def _apply_db_accounts(runner: Runner, root_pw: str, pws: Dict[str, str],
+                       *, restoring: bool = False) -> bool:
+    """Apply the same grants and verify all four logins for both rotation and DR."""
+    s = runner.settings
+    log("Creating least-privilege accounts (carlos, drugref, backup, exporter)")
+    sql = _PROVISION_SQL.format(
+        app=sql_escape(pws["app"]), drugref=sql_escape(pws["drugref"]),
+        backup=sql_escape(pws["backup"]), exporter=sql_escape(pws["exporter"]),
+        db=require_db_identifier(s),
+    )
+    # Abort before any store is touched on SQL failure: a failed step must not
+    # fall through to the credential-file rewrites and install passwords
+    # MariaDB never accepted (the app then bounces into auth failure).
+    # quiet: a client-side parse error echoes the failing statement's
+    # `near '...'` context, which for CREATE/ALTER USER could carry the new
+    # plaintext password into journald — capture instead of streaming stderr.
+    cp = runner.podman_user(
+        ["exec", "-i", "-e", "MYSQL_PWD", f"{s.app_pod}-db", "mariadb", "-uroot"],
+        input_text=sql, env={"MYSQL_PWD": root_pw}, quiet=True,
+    )
+    if cp.returncode != 0:
+        if restoring:
+            return False
+        # The SQL executes statement-by-statement, so the DATABASE may hold
+        # partially-applied new passwords even though no credential FILE was
+        # touched. The SQL is idempotent — re-running converges both sides.
+        warn(
+            "account provisioning SQL failed — no credential FILE was touched, but the "
+            "DATABASE may hold partially-applied new passwords (db down mid-run? wrong root "
+            "password?). Re-run 'carlos-ctl db-users' / 'carlos-ctl rotate db' to converge."
+        )
+        return False
+
+    # Re-auth gate: prove each new credential actually authenticates BEFORE
+    # any file is rewritten. A password set in the DB but failing auth (SQL
+    # mode quirk, truncation, plugin mismatch) would otherwise be written
+    # into the credential files and take the app down at its next reconnect.
+    probe_fail = False
+    for user, pw, extra in (
+        ("carlos", pws["app"], ["-h127.0.0.1"]),
+        ("drugref", pws["drugref"], ["-h127.0.0.1"]),
+        ("backup", pws["backup"], []),
+        ("exporter", pws["exporter"], ["-h127.0.0.1"]),
+    ):
+        cp = runner.podman_user(
+            ["exec", "-i", "-e", "MYSQL_PWD", f"{s.app_pod}-db",
+             "mariadb", f"-u{user}", *extra, "-e", "SELECT 1"],
+            env={"MYSQL_PWD": pw}, quiet=True,
+        )
+        if cp.returncode != 0:
+            probe_fail = True
+            warn(f"re-auth as '{user}' with the provisioned password FAILED")
+    if probe_fail and not restoring:
+        warn(
+            "the DATABASE passwords WERE already changed but the new credentials do not "
+            "authenticate — NO credential file was rewritten, so the files still hold the "
+            "PREVIOUS passwords. Recovery: re-run 'carlos-ctl db-users' / 'carlos-ctl "
+            "rotate db' (idempotent, mints fresh passwords); root access via "
+            "CARLOS_DB_ROOT_PASSWORD is unaffected."
+        )
+    return not probe_fail
+
+
+def restore_db_accounts(runner: Runner) -> None:
+    """Reconcile a restored server with its credential stores, without rotating them."""
+    from . import secrets as secrets_mod
+
+    s = runner.settings
+    pws = {}
+    for key, user, path, field in (
+        ("app", "carlos", s.properties_file, "db_username"),
+        ("drugref", "drugref", s.drugref_properties_file, "db_user"),
+    ):
+        lines = path.read_text().splitlines()
+        if first_match(lines, "db_password") == "__SEALED__":
+            lines = (s.run_secrets_dir / f"{user}-db.properties").read_text().splitlines()
+        if first_match(lines, field) != user:
+            raise CtlError(f"restore the managed {user} configuration before finish-install")
+        pws[key] = properties_unescape_value(first_match(lines, "db_password") or "")
+
+    exporter = s.exporter_mycnf_file
+    if not exporter.is_file():
+        raise CtlError("restore the exporter configuration before finish-install")
+    prefix = "password = "
+    lines = exporter.read_text().splitlines()
+    credential = next((line[len(prefix):] for line in lines if line.startswith(prefix)), "")
+    pws["exporter"] = properties_unescape_value(credential)
+    backup = s.conf_dir / "restic/backup-db.env"
+    sealed = secrets_mod.bundle_available(runner)
+    # Plaintext conf/restic is excluded from the files backup. Only an
+    # unsealed rebuild with no backup credential needs a new one.
+    missing = not backup.is_file() and not sealed
+    if missing:
+        pws["backup"] = s.get("CARLOS_DB_BACKUP_PASSWORD") or pysecrets.token_hex(16)
+    else:
+        raw = (backup.read_text() if backup.is_file()
+               else secrets_mod.bundle_get(runner, "backup_db", "env"))
+        values = parse_env_file(raw, ["BACKUP_DB_USER", "BACKUP_DB_PASSWORD"])
+        if values.get("BACKUP_DB_USER") != "backup":
+            raise CtlError("restore the backup account credentials before finish-install")
+        pws["backup"] = values.get("BACKUP_DB_PASSWORD", "")
+    for name, pw in pws.items():
+        if pw in ("__SEALED__", "__UNPROVISIONED__"):
+            raise CtlError(f"restore the {name} credential before finish-install")
+        secrets_mod.validate_db_password(pw, name)
+    if not _apply_db_accounts(runner, secrets_mod.need_db_password(runner), pws, restoring=True):
+        raise CtlError("restored database account provisioning failed. Retry finish-install")
+    if missing:
+        atomic_write(backup, "BACKUP_DB_USER=backup\nBACKUP_DB_PASSWORD="
+                     + secrets_mod.percent_q(pws["backup"]) + "\n", mode=0o600, durable=True)
+
+
 def provision_db_accounts(runner: Runner) -> bool:
     """Create-or-update the carlos/drugref/backup/exporter accounts with
     fresh random passwords and rewrite every credential store that holds
@@ -167,60 +305,7 @@ def provision_db_accounts(runner: Runner) -> bool:
         pws[name] = s.get(var) or pysecrets.token_hex(16)
         secrets_mod.validate_db_password(pws[name], var)
 
-    log("Creating least-privilege accounts (carlos, drugref, backup, exporter)")
-    sql = _PROVISION_SQL.format(
-        app=sql_escape(pws["app"]), drugref=sql_escape(pws["drugref"]),
-        backup=sql_escape(pws["backup"]), exporter=sql_escape(pws["exporter"]),
-        db=require_db_identifier(s),
-    )
-    # Abort before any store is touched on SQL failure: a failed step must not
-    # fall through to the credential-file rewrites and install passwords
-    # MariaDB never accepted (the app then bounces into auth failure).
-    # quiet: a client-side parse error echoes the failing statement's
-    # `near '...'` context, which for CREATE/ALTER USER could carry the new
-    # plaintext password into journald — capture instead of streaming stderr.
-    cp = runner.podman_user(
-        ["exec", "-i", "-e", "MYSQL_PWD", f"{s.app_pod}-db", "mariadb", "-uroot"],
-        input_text=sql, env={"MYSQL_PWD": root_pw}, quiet=True,
-    )
-    if cp.returncode != 0:
-        # The SQL executes statement-by-statement, so the DATABASE may hold
-        # partially-applied new passwords even though no credential FILE was
-        # touched. The SQL is idempotent — re-running converges both sides.
-        warn(
-            "account provisioning SQL failed — no credential FILE was touched, but the "
-            "DATABASE may hold partially-applied new passwords (db down mid-run? wrong root "
-            "password?). Re-run 'carlos-ctl db-users' / 'carlos-ctl rotate db' to converge."
-        )
-        return False
-
-    # Re-auth gate: prove each new credential actually authenticates BEFORE
-    # any file is rewritten. A password set in the DB but failing auth (SQL
-    # mode quirk, truncation, plugin mismatch) would otherwise be written
-    # into the credential files and take the app down at its next reconnect.
-    probe_fail = False
-    for user, pw, extra in (
-        ("carlos", pws["app"], ["-h127.0.0.1"]),
-        ("drugref", pws["drugref"], ["-h127.0.0.1"]),
-        ("backup", pws["backup"], []),
-        ("exporter", pws["exporter"], ["-h127.0.0.1"]),
-    ):
-        cp = runner.podman_user(
-            ["exec", "-i", "-e", "MYSQL_PWD", f"{s.app_pod}-db",
-             "mariadb", f"-u{user}", *extra, "-e", "SELECT 1"],
-            env={"MYSQL_PWD": pw}, quiet=True,
-        )
-        if cp.returncode != 0:
-            probe_fail = True
-            warn(f"re-auth as '{user}' with its NEW password FAILED")
-    if probe_fail:
-        warn(
-            "the DATABASE passwords WERE already changed but the new credentials do not "
-            "authenticate — NO credential file was rewritten, so the files still hold the "
-            "PREVIOUS passwords. Recovery: re-run 'carlos-ctl db-users' / 'carlos-ctl "
-            "rotate db' (idempotent, mints fresh passwords); root access via "
-            "CARLOS_DB_ROOT_PASSWORD is unaffected."
-        )
+    if not _apply_db_accounts(runner, root_pw, pws):
         return False
 
     # Record incomplete provisioning across the separate atomic credential
@@ -253,7 +338,7 @@ def provision_db_accounts(runner: Runner) -> bool:
         f.write("BACKUP_DB_USER=backup\n")
         f.write(f"BACKUP_DB_PASSWORD={secrets_mod.percent_q(pws['backup'])}\n")
     os.replace(backup_env_new, restic_dir / "backup-db.env")
-    # mysqld-exporter .my.cnf (metrics account; PROCESS/REPLICATION CLIENT +
+    # mysqld-exporter .my.cnf (metrics account; PROCESS/REPLICATION CLIENT/REPLICA MONITOR +
     # SELECT on performance_schema only — no PHI table access).
     exporter_new = s.exporter_mycnf_file.with_name(s.exporter_mycnf_file.name + ".new")
     exporter_new.parent.mkdir(parents=True, exist_ok=True)
@@ -284,17 +369,44 @@ def provision_db_accounts(runner: Runner) -> bool:
             f"could not chown {s.exporter_mycnf_file} to the exporter uid inside the userns "
             f"— mysqld metrics may be missing until 'carlos-ctl play'"
         )
-    # All four stores rewritten — the set is consistent again.
-    with contextlib.suppress(OSError):
-        incomplete.unlink()
-    log("Rewrote carlos.properties, drugref2.properties, backup-db.env, and exporter.my.cnf")
+    # Keep reporting failures from stranding rotated core credentials. The
+    # account change, durable handoff and grant validation are separate steps.
+    from . import install, release
 
-    # If this install is sealed (uses the SOPS+age bundle), fold the freshly
-    # rotated credentials into it and re-render /run — seal is idempotent and
-    # re-ingests the new plaintext, restoring the __SEALED__ placeholders.
-    if secrets_mod.bundle_available(runner):
-        log("Folding the rotated credentials into the secrets bundle")
-        secrets_mod.cmd_seal(runner)
+    active = install.location(s, "release.json")
+    managed = active.is_file() and not install.location(s, "pending.json").exists()
+    reporting_failed = False
+    try:
+        if managed:
+            state = install.load(active)
+            install.verify_identity(s, state)
+            release.check_images(runner, state["images"])
+            password = pysecrets.token_hex(32)
+            install.helper(runner, state, "reporting", report_password=password)
+            set_kv(s.properties_file, "db_reporting_password", password)
+    except (CtlError, OSError, subprocess.SubprocessError, ValueError):
+        reporting_failed = True
+    finally:
+        if secrets_mod.bundle_available(runner):
+            log("Folding the rotated credentials into the secrets bundle")
+            if secrets_mod.cmd_seal(runner):
+                raise CtlError("could not reseal the rotated credentials")
+    if managed:
+        if not reporting_failed:
+            try:
+                install.helper(runner, state, "sync-reporting")
+            except (CtlError, OSError, subprocess.SubprocessError):
+                reporting_failed = True
+        if reporting_failed:
+            try:
+                atomic_write(incomplete, _REPORTING_PENDING, mode=0o644)
+            except OSError:
+                warn("cannot update the reporting marker. Inspect the credential stores")
+            raise ReportingError(
+                "reporting failed after core rotation. Retry with carlos-ctl db-sync-reporting"
+            )
+    incomplete.unlink(missing_ok=True)
+    log("Rewrote carlos.properties, drugref2.properties, backup-db.env, and exporter.my.cnf")
     return True
 
 
@@ -414,13 +526,14 @@ def wait_db_accepting(
     drift: the probe statement carries no credential, so its stderr is safe
     to hand back for diagnosis ("Access denied" vs "Can't connect")."""
     s = runner.settings
-    deadline = time.time() + timeout
+    deadline = time.monotonic() + timeout
     last_err = ""
     while True:
         cp = runner.podman_user(
             ["exec", "-i", "-e", "MYSQL_PWD", f"{s.app_pod}-db",
              "mariadb", "-uroot", "-e", "SELECT 1"],
             env={"MYSQL_PWD": password}, capture=True, quiet=True,
+            timeout=max(0.001, min(10, deadline - time.monotonic())),
         )
         if cp.returncode == 0:
             return True, ""
@@ -434,9 +547,12 @@ def wait_db_accepting(
         # counters. Only a not-yet-accepting server is worth waiting out.
         if "access denied" in last_err.lower():
             return False, last_err
-        if time.time() >= deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             return False, last_err
-        time.sleep(2)
+        time.sleep(min(2, remaining))
+        if time.monotonic() >= deadline:
+            return False, last_err
 
 
 def maybe_adopt_default_schema(runner: Runner) -> None:

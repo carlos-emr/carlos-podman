@@ -786,7 +786,9 @@ def cmd_secrets_render(runner: Runner) -> int:
         # partial bundle still renders whatever it does have).
         c_pass = extract("carlos", "db_password")
         if c_pass:
+            report = extract("carlos", "db_reporting_password")
             fragment("carlos-db.properties", {
+                **({"db_reporting_password": report} if report else {}),
                 "db_username": extract("carlos", "db_username"),
                 "db_password": c_pass,
             })
@@ -853,7 +855,10 @@ Environment=CARLOS_ATTENDED_RECOVERY=1
 ExecStart=/usr/local/sbin/carlos-ctl secrets render
 # Wipe the unsealed plaintext on stop so a `systemctl stop` (maintenance,
 # decommission-without-reboot) doesn't leave DB credentials in the /run tmpfs.
-ExecStop=/bin/rm -f {run_dir}/carlos-db.properties {run_dir}/drugref-db.properties
+# The instance user owns the runtime directories. Clean up as that user too.
+# A reseal restarts only this service. Live assembled files belong to the app pod.
+ExecStop=/usr/sbin/runuser -u {service_user} -- /bin/rm -f \
+    {run_dir}/carlos-db.properties {run_dir}/drugref-db.properties
 # Sweep any decrypted age-key tempfile the render staged in /run tmpfs
 # (age.* / age-recovery.*). The render removes them in a finally block, but a
 # SIGKILL (OOM, `systemctl kill -s KILL`) between the systemd-creds/openssl
@@ -1205,6 +1210,10 @@ def cmd_seal(runner: Runner) -> int:
         if not props.is_file():
             continue
         lines = props.read_text().splitlines()
+        report = first_match(lines, "db_reporting_password")
+        if section == "carlos" and report and report != "__SEALED__":
+            bundle_set(runner, section, "db_reporting_password", properties_unescape_value(report))
+            set_kv(props, "db_reporting_password", "__SEALED__")
         if any(line.startswith("db_password=__SEALED__") for line in lines):
             continue
         u = first_match(lines, user_key) or ""
@@ -1292,7 +1301,8 @@ def cmd_seal(runner: Runner) -> int:
     log(f"Installing {unit_path}")
     s.systemd_dir.mkdir(parents=True, exist_ok=True)
     unit_path.write_text(_SECRETS_UNIT_TEMPLATE.format(
-        instance=s.instance, service_uid=s.service_uid(), emr_home=s.emr_home,
+        instance=s.instance, service_uid=s.service_uid(),
+        service_user=s.service_user, emr_home=s.emr_home,
         run_dir=s.run_secrets_dir, age_key_file=s.age_key_file,
     ))
     unit_path.chmod(0o644)
@@ -1485,11 +1495,17 @@ def _rotate_db(runner: Runner, args: List[str]) -> int:
             "app still runs as db root — provision least-privilege accounts first: "
             "carlos-ctl db-users"
         )
-    if not dbops.provision_db_accounts(runner):
-        raise CtlError(
-            "rotation aborted AFTER the DB accounts were re-passworded — see the warnings "
-            "above for the recovery path"
-        )
+    failure = None
+    try:
+        if not dbops.provision_db_accounts(runner):
+            raise CtlError(
+                "rotation aborted AFTER the DB accounts were re-passworded — see the warnings "
+                "above for the recovery path"
+            )
+    except dbops.ReportingError as exc:
+        # Only raised after the verified core stores and any reseal completed.
+        # Reload those credentials even when reporting still needs attention.
+        failure = exc
     if do_restart:
         dbops.restart_app_and_waf(runner)
     else:
@@ -1497,6 +1513,8 @@ def _rotate_db(runner: Runner, args: List[str]) -> int:
             "--no-restart: apply the rotated credentials with 'carlos-ctl play' (or restart "
             "the app pod) BEFORE the app's pooled connections recycle"
         )
+    if failure:
+        raise failure
     return 0
 
 

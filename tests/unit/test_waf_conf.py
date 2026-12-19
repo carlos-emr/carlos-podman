@@ -527,7 +527,12 @@ def test_every_tomcat_connector_rejects_suspicious_uris(server_xml: Path, minimu
     for c in connectors:
         assert c.get("rejectSuspiciousURIs") == "true", c.get("port")
         assert c.get("relaxedPathChars") is None, c.get("port")
-        assert c.get("relaxedQueryChars") is None, c.get("port")
+        if server_xml == SERVER_XML:
+            assert c.get("relaxedQueryChars") == "[]|{}^"
+            assert c.get("maxParameterCount") == "10000"
+            assert c.get("maxHttpHeaderSize") == "16384"
+        else:
+            assert c.get("relaxedQueryChars") is None
 
 
 def test_global_crs_exclusions_are_the_anchored_session_cookie_only() -> None:

@@ -165,3 +165,86 @@ class TestCertSelfIssuedAnchoring:
         r = mk_runner()
         self._wire(r, "CN = anything, O = x", "CN = anything, O = x")
         assert _cert_is_self_issued_for(r, Path("/c"), "") is False
+
+
+@pytest.mark.parametrize("host,flag", [
+    ("192.0.2.1", "-verify_ip"), ("2001:db8::1", "-verify_ip"),
+    ("emr.example.ca", "-verify_hostname"),
+])
+def test_verify_certificate_address_type(mk_runner, tmp_path, host, flag):
+    from carlos_ctl.edge import check_pair
+
+    runner = mk_runner(f"SERVER_NAME={host}\n")
+    runner.script("openssl", "x509", "-pubkey", out="same")
+    runner.script("openssl", "pkey", "-pubout", out="same")
+    check_pair(runner, tmp_path / "cert", tmp_path / "key")
+    assert runner.called_with(flag, host)
+
+
+@pytest.mark.parametrize("enabled", ["1", "0"])
+def test_manual_tls_reload_without_systemd(mk_runner, monkeypatch, enabled):
+    from carlos_ctl.tlsops import _restart_cert_consumers
+
+    runner = mk_runner(f"OBS_ENABLED={enabled}\n")
+    monkeypatch.setattr(runner, "systemd_running", lambda: False)
+    s = runner.settings
+    for path in (s.rendered_waf_yaml, s.rendered_obs_yaml, s.emr_home / "container/.deployed"):
+        path.touch()
+    assert _restart_cert_consumers(runner) == []
+    assert runner.called_with("kube", "play", "--replace", "--network", s.edge_net_name)
+    assert runner.called_with(str(s.rendered_obs_yaml)) == (enabled == "1")
+
+
+@pytest.mark.parametrize("verb,args", [("cert-renew", []), ("cert", ["acme"])])
+def test_pending_acme_recovers_pair_and_defers_all_restarts(mk_runner, verb, args):
+    from carlos_ctl import cli, install
+
+    runner = mk_runner(_ACME_ENV)
+    _deploy(runner)
+    _stage_live_cert(runner)
+    s = runner.settings
+    pending = install.location(s, "pending.json")
+    install.save(pending, {"phase": "validated"})
+    certs = _certs_dir(runner)
+    assert cli._dispatch(verb, args, runner) == 0
+    assert (certs / "fullchain.pem").read_bytes() == b"CERT"
+    assert cert_restart_marker(runner).exists()
+    # The same chain must still be copied if only the key was lost.
+    (certs / "privkey.pem").unlink()
+    assert cli._dispatch(verb, args, runner) == 0
+    assert (certs / "privkey.pem").read_bytes() == b"KEY"
+    assert cli._dispatch(verb, args, runner) == 0
+    assert cert_restart_marker(runner).exists()
+    assert not runner.called_with("restart") and not runner.called_with("kube", "play")
+    pending.unlink()
+    assert cli._dispatch(verb, args, runner) == 0
+    assert runner.called_with("restart", s.waf_pod + ".service")
+    assert runner.called_with("restart", s.obs_pod + ".service")
+    assert not cert_restart_marker(runner).exists()
+
+
+@pytest.mark.parametrize("server", ["192.0.2.17", "2001:db8::7"])
+@pytest.mark.parametrize("existing", ["absent", "legacy", "operator"])
+def test_selfsigned_ip_sans_with_real_openssl(mk_settings, server, existing):
+    from carlos_ctl.edge import check_pair
+    from carlos_ctl.runner import Runner
+
+    runner = Runner(mk_settings(f"SERVER_NAME={server}\nBIND_IP=127.0.0.1\n"))
+    certs = _certs_dir(runner)
+    chain, key = certs / "fullchain.pem", certs / "privkey.pem"
+    if existing != "absent":
+        certs.mkdir(parents=True)
+        cn = server if existing == "legacy" else "operator.example.ca"
+        runner.run([
+            "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "3650",
+            "-subj", f"/CN={cn}", "-addext", f"subjectAltName=DNS:{server},IP:127.0.0.1",
+            "-out", str(chain), "-keyout", str(key),
+        ], check=True, quiet=True)
+        if existing == "operator":
+            original = (chain.read_bytes(), key.read_bytes())
+            assert not ensure_selfsigned_cert(runner)
+            assert original == (chain.read_bytes(), key.read_bytes())
+            return
+    assert ensure_selfsigned_cert(runner)
+    check_pair(runner, chain, key)
+    assert not ensure_selfsigned_cert(runner)

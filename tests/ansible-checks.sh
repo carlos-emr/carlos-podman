@@ -264,6 +264,49 @@ if grep -qE 'changed=[1-9]' <<<"$out"; then
     fail=1
 fi
 
+echo "==> a failed first install uses the corrected Pod limits on resume"
+# Run the actual role tasks against a disposable instance. No pinning command
+# may run during maintenance, even on an already managed instance.
+spec_home="$WORK/spec-instance"
+mkdir -p "$spec_home/container/guard" "$spec_home/container/conf/waf/certs"
+ln -s "$ROOT/ansible/roles/carlos_podman/templates" "$WORK/plays/templates"
+sed -n '/^- name: Check for a verified managed deployment$/,/^- name: Render the systemd units and timers$/p' \
+    "$ROOT/ansible/roles/carlos_podman/tasks/instance.yml" | sed '$d' > "$WORK/plays/spec-tasks.yml"
+sed -n '/^- name: Check for TLS material$/,/^  register: _tls_selfsigned$/p' \
+    "$ROOT/ansible/roles/carlos_podman/tasks/instance.yml" >> "$WORK/plays/spec-tasks.yml"
+cat > "$WORK/plays/specs.yml" <<'EOF'
+- hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - "{{ playbook_dir }}/../roles/carlos_podman/defaults/main.yml"
+    - "{{ playbook_dir }}/../roles/carlos_podman/vars/main.yml"
+  tasks:
+    - name: Exercise role spec rendering
+      ansible.builtin.include_tasks: spec-tasks.yml
+EOF
+run_instance_specs() {
+    ANSIBLE_ROLES_PATH="$ROOT/ansible/roles" \
+        ansible-playbook -i localhost, -e "@$WORK/overrides.json" \
+        -e "carlos_emr_home=$spec_home" -e "carlos_ctl_bin=/bin/false" \
+        -e "carlos_server_name=192.0.2.17" -e "carlos_mem_limit=$1" "$WORK/plays/specs.yml"
+}
+run_instance_specs 4Gi
+chain="$spec_home/container/conf/waf/certs/fullchain.pem"
+openssl verify -partial_chain -trusted "$chain" -verify_ip 192.0.2.17 "$chain"
+spec="$spec_home/container/carlos-app"
+grep -Fq 'memory: "4Gi"' "$spec.yaml"
+test ! -e "$spec.base.yaml"
+cp "$spec.yaml" "$spec.base.yaml"
+echo '# first candidate' > "$spec.yaml"
+echo '{}' > "$spec_home/container/guard/pending.json"
+run_instance_specs 7Gi
+grep -Fq 'memory: "7Gi"' "$spec.base.yaml"
+grep -Fxq '# first candidate' "$spec.yaml"
+echo '{}' > "$spec_home/container/guard/release.json"
+run_instance_specs 8Gi
+grep -Fq 'memory: "8Gi"' "$spec.base.yaml"
+
 echo "==> token-free renders"
 for d in "$WORK/render-on" "$WORK/render-off"; do
     if grep -rE '@[A-Z0-9_]+@' "$d" >/dev/null 2>&1; then
@@ -1034,8 +1077,8 @@ echo "==> clinical/data knobs: opt-in with upstream defaults preserved"
 # Finding C24/C27: carlos_rx_allergy_checking and carlos_jdbc_zero_date are
 # opt-in knobs — the rendered defaults must keep the upstream values, and a
 # host_vars override must actually reach the file.
-if ! grep -q '^RX_ALLERGY_CHECKING=no' "$WORK/pin-fresh/carlos.properties"; then
-    echo "FAIL: RX_ALLERGY_CHECKING default drifted from the upstream 'no'"
+if ! grep -q '^RX_ALLERGY_CHECKING=yes' "$WORK/pin-fresh/carlos.properties"; then
+    echo "FAIL: RX_ALLERGY_CHECKING default drifted from the upstream 'yes'"
     fail=1
 fi
 if ! grep -q 'zeroDateTimeBehavior=round&' "$WORK/pin-fresh/carlos.properties"; then
@@ -1043,9 +1086,9 @@ if ! grep -q 'zeroDateTimeBehavior=round&' "$WORK/pin-fresh/carlos.properties"; 
     fail=1
 fi
 pin_render "$WORK/pin-knobs" "$WORK/pin-knobs/emr" \
-    -e carlos_rx_allergy_checking=yes -e carlos_jdbc_zero_date=convertToNull
-if ! grep -q '^RX_ALLERGY_CHECKING=yes' "$WORK/pin-knobs/carlos.properties"; then
-    echo "FAIL: carlos_rx_allergy_checking=yes did not reach carlos.properties"
+    -e carlos_rx_allergy_checking=no -e carlos_jdbc_zero_date=convertToNull
+if ! grep -q '^RX_ALLERGY_CHECKING=no' "$WORK/pin-knobs/carlos.properties"; then
+    echo "FAIL: carlos_rx_allergy_checking=no did not reach carlos.properties"
     fail=1
 fi
 if ! grep -q 'zeroDateTimeBehavior=convertToNull&' "$WORK/pin-knobs/carlos.properties"; then

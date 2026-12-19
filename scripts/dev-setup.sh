@@ -167,7 +167,7 @@ values = {
     "db_name": "carlos",
     "db_root_password": db_pw_props,
     "encryption_secret_key": enc_key,
-    "rx_allergy_checking": "no",
+    "rx_allergy_checking": "yes",
     "billing_province": province,
     "server_name": server_name,
     "pin_encrypted_effective": "no",

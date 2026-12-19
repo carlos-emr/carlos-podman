@@ -64,3 +64,24 @@
       from carlos_ctl.cli import main
 
       sys.exit(main())
+
+- name: Install verified release build inputs alongside the controller
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../release/"
+    dest: "{{ carlos_ctl_lib_dir }}/release/"
+    mode: "0644"
+    directory_mode: "0755"
+    owner: root
+    group: root
+
+- name: Install release Tomcat configuration
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../conf/{{ item }}/"
+    dest: "{{ carlos_ctl_lib_dir }}/release/conf/{{ item }}/"
+    mode: "0644"
+    directory_mode: "0755"
+    owner: root
+    group: root
+  loop:
+    - tomcat
+    - drugref

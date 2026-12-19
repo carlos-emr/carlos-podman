@@ -88,6 +88,12 @@ Files:
   PyYAML/bcrypt). Installed by the Ansible role to
   `/usr/local/lib/carlos-ctl/` with a `/usr/local/sbin/carlos-ctl` shim — no
   pip, no PyPI, no network at deploy time. Lifecycle-grouped verbs:
+  `install` / `upgrade` / `finish-install` / `release-status` /
+  `cert` / `waf` / `config diff` / `clinical-check` / `db-info` / `db-validate` /
+  `db-repair` / `db-baseline` / `db-apply-settings` / `db-sync-reporting` /
+  `bootstrap-admin` / `demo-data` / `cds-import` / `cds-export` /
+  `o19-preflight` / `import-o19` / `release-render`
+  ([managed release](docs/managed-release.md)) /
   `build [--use-cache]` / `source <show|update|set|clear>` (which CARLOS +
   DrugRef versions and artifacts builds use — the release-first sticky pins,
   persisted at `$EMR_HOME/build/.source-pin` and `.source-pin.drugref`) /
@@ -228,6 +234,8 @@ Files:
 
 ## Quick start
 
+[Managed Debian release workflow](docs/managed-release.md) covers the default ON and BC application installation.
+
 > [QUICKSTART.md](QUICKSTART.md) explains both available paths: a small
 > sample-data pod for evaluation and the standard Ontario or British Columbia
 > deployment. The steps below are the full Ansible workflow, including the WAF,
@@ -306,6 +314,26 @@ it. Two alternatives (set `carlos_tls_mode` in host_vars):
 `play` never clobbers an operator-placed cert; in selfsigned mode it only
 (re)generates one that is missing or an expired self-issued pair.
 
+**Use the managed installer on a fresh amd64 host.** After provisioning
+with Ansible, review the [ON and BC release procedure](docs/managed-release.md).
+The following commands install the pinned package payloads in the application
+pod, migrate the database and validate DrugRef and PDF rendering before the
+WAF starts.
+
+~~~bash
+sudo EMR_HOME=/usr/local/emr carlos-ctl install --plan
+sudo EMR_HOME=/usr/local/emr carlos-ctl install
+sudo EMR_HOME=/usr/local/emr carlos-ctl check
+~~~
+
+Retrieve the one-time administrator handoff privately from
+`$EMR_HOME/data/release-state/bootstrap/initial-admin.txt`. Use `upgrade`
+for existing databases and review the separate pre-Flyway adoption steps
+first. Skip the manual image and SQL instructions below for managed releases.
+
+<details>
+<summary>Alternative manual deployment with source, WAR or prebuilt images</summary>
+
 **5. Build the CARLOS and DrugRef images.** The role installed the build
 context to `$EMR_HOME/build/`. The first build resolves each app's newest
 GitHub release (newest non-prerelease by publish time > newest prerelease >
@@ -381,6 +409,8 @@ backup/monitor timers:
 sudo EMR_HOME=/usr/local/emr carlos-ctl play
 sudo EMR_HOME=/usr/local/emr carlos-ctl check
 ```
+
+</details>
 
 **10. Seal secrets** into the SOPS+age single-master bundle (TPM-protected
 key at rest where available) and escrow the age private key AND the full
@@ -801,6 +831,9 @@ requires **double confirmation**: type `yes`, then re-type the instance name
 
 ## carlos.properties (replaces oscar.properties)
 
+New hosts install a short site override. The deployed webapp supplies clinical
+defaults. For existing hosts, run `carlos-ctl config diff` before `upgrade`.
+
 CARLOS locates its override properties file via the JVM flag
 `-Dcarlos_override_properties=/run/carlos-config/carlos.properties` (set in
 `CATALINA_OPTS` in the pod spec). Your editable base file
@@ -811,7 +844,7 @@ $EMR_HOME/container/conf/carlos/carlos.properties
 
 is read by the `carlos-init` initContainer, which assembles the effective
 config (that base plus, if sealing is in use, the db-credential fragment)
-into the `carlos-config` tmpfs `emptyDir` at
+into the instance-specific runtime directory mounted at
 `/run/carlos-config/carlos.properties` and chowns it to the runtime user —
 the app container then reads it read-only. The base lives at a plain,
 editable host path instead of the old `oscar.properties` Podman secret (keep
@@ -910,6 +943,9 @@ installs need nothing — the guard only arms after the first successful
 `play`).
 
 ### Schema
+
+Managed installs use `install` or `upgrade` to apply and validate Flyway.
+The following manual instructions apply to separately built images.
 
 CARLOS's schema is now Flyway-managed upstream: a consolidated
 `V1` genesis baseline plus sequential forward migrations under
@@ -1544,6 +1580,10 @@ survive a disable/enable round trip.
 
 ## DrugRef
 
+Managed deployments load the pinned package dataset into an empty schema
+and run a real lookup before accepting traffic. The following procedure
+covers the independent image build.
+
 Drug and interaction lookups run in the pod's `drugref` container, built by
 `carlos-ctl build` from
 [carlos-emr/drugref2026](https://github.com/carlos-emr/drugref2026), with the
@@ -1694,7 +1734,7 @@ series, so the monitor's statvfs sweep remains the authoritative
 all-volumes disk check. Runs as `nobody` with all caps dropped, so 0600
 host secrets stay unreadable) and `mysqld-exporter`
 (MariaDB, via the least-priv `exporter` account provisioned by
-`play`/`db-users` — `PROCESS`/`REPLICATION CLIENT` + `SELECT` on
+`play`/`db-users` — `PROCESS`, `REPLICATION CLIENT`, `REPLICA MONITOR` and `SELECT` on
 `performance_schema` only, no PHI table access) listen on pod loopback /
 the obs pod; `vmagent` scrapes
 them — plus VictoriaLogs' own `/metrics` (its `vl_rows_ingested_total`
@@ -2074,7 +2114,7 @@ sudo carlos-ctl db-users && sudo carlos-ctl play
 
 This creates `carlos` (ALL on `carlos.*`), `drugref` (ALL on `drugref2.*`),
 `backup` (global read/dump/binlog privileges only), and `exporter` (metrics —
-`PROCESS`/`REPLICATION CLIENT` + `SELECT` on `performance_schema` only;
+`PROCESS`, `REPLICATION CLIENT`, `REPLICA MONITOR` and `SELECT` on `performance_schema` only;
 provisioned only when the obs profile is on — re-run `db-users` after
 enabling it), rewrites the credential files with distinct generated
 passwords, and retires root to admin-only use. A compromised webapp then
@@ -2217,6 +2257,9 @@ What each one does:
   on a sealed host, and an **automatic app+WAF restart** so the running app
   never sits on retired credentials. `--no-restart` defers the bounce for a
   batched maintenance window — then finish with `carlos-ctl play` promptly.
+  On a managed release, a reporting failure still returns an error after
+  the core credential handoff. Use `sudo carlos-ctl db-sync-reporting` to
+  retry reporting grants and validation without changing the core passwords.
 - **`rotate db-root`** changes root inside the db container and refreshes the
   `carlos-db` Podman secret. If the secret is in use it says so and defers —
   the secret only bootstraps an *empty* datadir, so that can wait (re-run the
@@ -2284,10 +2327,10 @@ the datadir). Full QUERY logging is heavy and can persist PHI inside
 statements — size retention and treat the audit file as PHI if you widen
 the event set.
 
-**Clinical-safety toggles.** `carlos_rx_allergy_checking` (default `no`,
-the inherited upstream value): prescriptions are NOT checked against the
-patient's recorded allergies until a site opts in — interaction warnings
-are separately on. Sites SHOULD evaluate `yes`.
+**Clinical settings.** New installs enable allergy checking at prescribing time
+(`carlos_rx_allergy_checking=yes`), matching the packaged application.
+Existing explicit settings are preserved during upgrades. Review any site
+that still has `RX_ALLERGY_CHECKING=no` with the clinical lead.
 `carlos_jdbc_zero_date` (default `round`): a stored `0000-00-00` becomes a
 REAL date on read — a fabricated clinical date; `convertToNull` surfaces it
 as null instead. Both are host_vars knobs; changes re-render on the next
@@ -2582,7 +2625,9 @@ Behavior changes an existing install should review before/after pulling:
   `.cert-restart-needed` marker (retried daily, nagged by the monitor,
   cleared by a healthy `play`). On a not-yet-deployed instance (first-time
   acme issuance before the first play) consumer restarts are skipped and the
-  run stays rc 0.
+  run stays rc 0. During managed maintenance both `cert-renew` and
+  `cert acme` may install the pair. `finish-install` starts the consumers
+  after the release checks pass.
 - **Binlog snapshot retention only applies while nightly fulls are fresh**:
   during a full-backup outage the 15-minute ships keep accumulating instead
   of age-expiring, preserving the replay chain that rolls the last good dump
@@ -3037,9 +3082,22 @@ sudo CARLOS_RESTORE_CONFIRMED=carlos carlos-ctl backup restore
 sudo carlos-ctl backup restore --stop-datetime='2026-07-05 14:30:00'
 # From a specific snapshot (not the latest):
 sudo carlos-ctl backup restore --snapshot=<restic-snapshot-id>
-# Afterwards, restart the app so it reconnects:
-sudo carlos-ctl play
+# After a successful managed restore, check the release and validate before restarting.
+sudo carlos-ctl release-status
+sudo carlos-ctl finish-install
+# For an unmanaged installation, use sudo carlos-ctl play instead.
 ```
+
+For [managed releases](docs/managed-release.md#existing-installations-and-recovery),
+restore the matching documents and configuration before `finish-install`.
+While the clinic remains offline, this command rebuilds the application,
+backup, exporter and reporting accounts and checks access using the restored
+credentials. If the unsealed backup credential is missing, it creates one.
+After a point-in-time restore, base-dump-only recovery or an accepted gap
+in the final binlog shipment, the controller requires a fresh full backup
+and restore drill before it reopens the clinic. If a reboot stopped the
+database during a managed restore, use `sudo carlos-ctl finish-install --database-only`
+before retrying the restore.
 
 Documents/config are separate restic tags — recover them directly with
 `restic restore latest --tag files --target /tmp/restore` (any restic — the
@@ -3056,7 +3114,7 @@ app containers are stopped):
    at the copy step). Manual fallback, mirroring what the verb runs:
    `podman exec -it <instance>-app-db bash`, then
    `mariadb-binlog --no-defaults --start-position=<anchor-pos> /tmp/binlog-replay/binlog.0000NN ... | mariadb -uroot -p --init-command='SET SESSION sql_log_bin=0'`.
-3. **After any `--stop-datetime` restore, run `sudo carlos-ctl backup full`
+3. **After an unmanaged `--stop-datetime` restore, run `sudo carlos-ctl backup full`
    immediately** — the local chain still contains the discarded timeline, and
    only a fresh dump (new anchor, `--flush-logs`) fences it off from a later
    restore-to-latest.

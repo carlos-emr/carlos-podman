@@ -44,7 +44,9 @@
          clients only ever see nginx's own header.
          rejectSuspiciousURIs: see the TLS connector below; set on both so
          the two front doors into the same webapp parse paths identically. -->
-    <Connector port="8080" protocol="HTTP/1.1"
+    <Connector maxHttpHeaderSize="16384" maxParameterCount="10000"
+               relaxedQueryChars="[]|{}^"
+               port="8080" protocol="HTTP/1.1"
                address="127.0.0.1"
                connectionTimeout="20000"
                maxPostSize="52428800"
@@ -84,10 +86,11 @@
          default.conf.template) yet still reach the route here; nginx refuses
          the path-parameter shapes too, and this closes them on Tomcat's side
          whatever proxy sits in front. No CARLOS URL takes any of these
-         shapes. No relaxedPathChars/relaxedQueryChars are set on either
-         connector: Tomcat's strict defaults reject raw " < > ` and the like
-         in the request line. -->
-    <Connector port="8443" protocol="org.apache.coyote.http11.Http11NioProtocol"
+         shapes. Keep strict paths. Allow only the five query characters
+         used by the packaged application and Ocean Toolbar. -->
+    <Connector maxHttpHeaderSize="16384" maxParameterCount="10000"
+               relaxedQueryChars="[]|{}^"
+               port="8443" protocol="org.apache.coyote.http11.Http11NioProtocol"
                SSLEnabled="true" scheme="https" secure="true"
                connectionTimeout="20000"
                maxPostSize="52428800"
