@@ -363,7 +363,7 @@ class TestRestoreToLatestOrdering:
             f"< load({load_i})"
         )
 
-    @pytest.mark.parametrize("outcome", ["dry", "failure", "success"])
+    @pytest.mark.parametrize("outcome", ["dry", "preload", "failure", "success", "rewind"])
     def test_restore_invalidates_pending_acceptance_only_on_live_write(
         self, mk_runner, monkeypatch, outcome
     ):
@@ -371,7 +371,8 @@ class TestRestoreToLatestOrdering:
 
         runner = mk_runner("CARLOS_DB_ROOT_PASSWORD=rootpw\nCARLOS_RESTORE_CONFIRMED=carlos\n"
                            "CARLOS_PROVINCE=bc\n")
-        ctx = self._wire(runner, monkeypatch)
+        problem = "chain unavailable" if outcome == "preload" else None
+        ctx = self._wire(runner, monkeypatch, chain_problem=problem)
         s = runner.settings
         monkeypatch.setattr(s, "quadlet_dir", lambda: s.emr_home / "units")
         pending = install.location(s, "pending.json")
@@ -383,14 +384,16 @@ class TestRestoreToLatestOrdering:
         if outcome == "failure":
             monkeypatch.setattr(backup, "_pipe_filtered_dump", lambda *a, **k: False)
         try:
-            ok = backup._restore_pitr(ctx, ["--dry-run"] if outcome == "dry" else [])
-            assert ok == (outcome != "failure")
+            flags = {"dry": ["--dry-run"], "rewind": ["--stop-datetime", "2026-02-01 00:00:00"]}
+            ok = backup._restore_pitr(ctx, flags.get(outcome, []))
+            assert ok == (outcome not in ("preload", "failure"))
             state = install.load(pending)
-            if outcome == "dry":
+            if outcome in ("dry", "preload"):
                 assert state["phase"] == "validated" and state["snapshot"] == "a" * 64
                 assert not install.location(s, "maintenance").exists()
             else:
                 assert state["phase"] == ("restored" if ok else "restoring")
+                assert state.get("rewound", False) == (outcome == "rewind")
                 assert state["images"] == release["images"] and state["action"] == "restore"
                 assert "snapshot" not in state and install.location(s, "maintenance").exists()
         finally:

@@ -349,19 +349,19 @@ def begin_restore(runner: Runner, snapshot_id: str) -> bool:
         phase="restoring",
         demo=False,
     )
+    stop(runner, s.waf_pod, s.waf_pod)
     save(pending, record)
     save(location(s, "maintenance"), record)
     location(s, "testing").unlink(missing_ok=True)
-    stop(runner, s.waf_pod, s.waf_pod)
     return True
 
 
-def complete_restore(s: Settings) -> None:
+def complete_restore(s: Settings, *, rewound: bool = False) -> None:
     pending = location(s, "pending.json")
     record = load(pending)
     if record["action"] != "restore" or record["phase"] != "restoring":
         raise CtlError("restore checkpoint changed. Keep the release offline")
-    record["phase"] = "restored"
+    record.update(phase="restored", rewound=rewound)
     save(pending, record)
 
 
@@ -374,16 +374,32 @@ def cutover(runner: Runner, verb: str, args: List[str]) -> int:
     existing = guard.datadir_initialized(s.data_dir)
     if current.exists():
         verify_identity(s, load(current))
-    if verb in ("db-baseline", "import-o19", "cds-import") and pending.exists():
+    if verb in ("upgrade", "db-baseline", "import-o19", "cds-import") and pending.exists():
         state = load(pending)
         verify_identity(s, state)
-        if (
-            state["phase"] != "candidate"
-            and not (verb == "db-baseline" and state["phase"] == "stamping")
-        ) or state["action"] not in (
-            ("upgrade", "db-baseline") if verb == "db-baseline" else (verb,)
-        ):
+        # A first adoption may have restored an unmanaged, pre-Flyway database.
+        # Only an explicit adoption command may migrate it, with a new backup.
+        readopt = (
+            not current.exists()
+            and verb in ("upgrade", "db-baseline")
+            and state["action"] == "restore"
+            and state["phase"] == "restored"
+        )
+        retry_import = (
+            verb in ("import-o19", "cds-import")
+            and state["phase"] == "candidate"
+            and state["action"] == verb
+        )
+        retry_baseline = (
+            verb == "db-baseline"
+            and state["phase"] in ("candidate", "stamping")
+            and state["action"] in ("upgrade", "db-baseline")
+        )
+        if not (readopt or retry_import or retry_baseline):
             raise CtlError("another release action is pending")
+        if state.get("controller", state["release"]) != release.manifest()["release"]:
+            raise CtlError("resume with the release used to start the operation")
+        state.pop("rewound", None)
         state.update(action=verb, args=args if verb == "db-baseline" else [], phase="candidate")
     elif verb == "finish-install":
         # Also recover the first marker left by older controllers.
@@ -506,6 +522,10 @@ def cutover(runner: Runner, verb: str, args: List[str]) -> int:
     # Startup retries must prove the live database still matches. Never
     # re-run an import merely because its clinical probes were interrupted.
     helper(runner, state, "validate")
+    if verb == "restore" and state.pop("rewound", False):
+        # No timer or external backup can run while pending. Re-anchor the
+        # binlogs past the discarded timeline before letting writers resume.
+        state["recovery_snapshot"] = snapshot(runner)
     state["phase"] = "validated"
     save(pending, state)
     if verb in ("install", "upgrade", "db-baseline", "rollback", "restore"):
@@ -556,6 +576,21 @@ def command(runner: Runner, verb: str, args: List[str]) -> int:
             print("Require fresh full backup and successful restore drill")
         print("Provision, migrate, validate, check DrugRef and PDF, then start WAF")
         return release.config_diff(s)
+    if verb == "finish-install" and args == ["--database-only"]:
+        # Recovery after a reboot in the middle of a load or baseline.
+        # A normal play is unsafe until the operator has reconciled the DB.
+        recovery = load(location(s, "pending.json"))
+        if not location(s, "maintenance").is_file() or not guard.datadir_initialized(s.data_dir):
+            raise CtlError("database-only recovery requires fenced, initialized data")
+        verify_identity(s, recovery)
+        validate.validate_instance(runner)
+        lifecycle2.validate_rendered(runner)
+        lifecycle2.datadir_guard(runner)
+        lifecycle2.db_isolation_gate(runner)
+        secrets.need_db_password(runner)
+        database(runner)
+        log("Recovery database ready. Application and WAF remain stopped")
+        return 0
     if verb == "db-baseline" and args not in ([], ["--dry-run"], ["--stamp-only"]):
         raise CtlError("usage: db-baseline [--dry-run|--stamp-only]")
     if (
@@ -572,7 +607,14 @@ def command(runner: Runner, verb: str, args: List[str]) -> int:
                     name,
                     *(
                         info.get(k, "-")
-                        for k in ("release", "province", "database", "phase", "snapshot")
+                        for k in (
+                            "release",
+                            "province",
+                            "database",
+                            "phase",
+                            "snapshot",
+                            "recovery_snapshot",
+                        )
                     ),
                 )
         return 0

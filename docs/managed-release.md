@@ -78,8 +78,10 @@ matching nginx limit declarations before maintenance. The role preserves
 locally edited files. Review `config diff` for keys returning to packaged
 defaults and required service settings. It prints names only. Conversion
 recognizes exact stock lines of the previous full template. Existing
-PIN settings, encryption keys, custom site settings and an explicit allergy
-setting survive. Fresh installs enable allergy checking. The in-app rate
+PIN settings, encryption keys, custom site settings and explicit choices
+for allergy checking and private consent survive. The previous template
+disabled both by default. Review `RX_ALLERGY_CHECKING` and
+`privateConsentEnabled` with the clinic. Fresh installs enable both. The in-app rate
 limiter keeps its Podman setting because rootless forwarding can combine
 client addresses. The WAF blocks by default. Integrator request logging
 stays off unless explicitly enabled. If the inventory conflicts with the
@@ -133,6 +135,18 @@ This path does not run migrations. By default it uses the committed release.
 Supplying the full pre-upgrade snapshot ID recorded on that release selects
 its predecessor when available. Verify the images and configuration match
 the point in time you are recovering, especially after binlog replay.
+For a point-in-time restore, recover the matching documents and configuration
+before running `finish-install`. The controller takes a new full backup and
+requires a successful restore drill before allowing new writes. This keeps
+the discarded binlog history out of future restores.
+
+If the host rebooted mid-restore or mid-stamp, use
+`finish-install --database-only` to start MariaDB with the application and
+WAF still stopped. This requires an existing maintenance record and an
+initialized data volume. Retry an interrupted load with `backup restore`.
+If the first adoption restored an unmanaged database, review the restored
+schema and explicitly retry `upgrade` or `db-baseline`. Both require a new
+verified backup.
 
 `db-migrate` without files uses packaged Flyway. SQL files still use the
 existing collation-pinned SQL path. `db-apply-settings` restarts MariaDB

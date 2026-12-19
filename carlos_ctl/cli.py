@@ -29,7 +29,8 @@ carlos-ctl — CARLOS EMR pod runtime (app, obs, waf) under rootless podman
 MANAGED RELEASE (verified Debian payloads, rootless Podman):
   install [--plan | --demo]  fresh ON/BC deployment. Demo data is opt-in
   upgrade [--plan]      snapshot, restore drill, migrate and promote candidates
-  finish-install        resume an interrupted installation or upgrade
+  finish-install        resume an interrupted installation, restore or upgrade
+  finish-install --database-only  start only MariaDB for fenced recovery
   release-status        candidate, active and previous releases
   config diff           report changes by key only
   clinical-check        real DrugRef lookup and sandboxed PDF print

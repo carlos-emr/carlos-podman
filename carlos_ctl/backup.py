@@ -2017,10 +2017,14 @@ def _restore_pitr(ctx: BackupContext, argv: List[str]) -> bool:
             f"carlos.db_root_password"
         )
         return False
+    from . import install
+
+    pending = install.location(s, "pending.json").is_file()
+    managed_restore = pending or install.location(s, "release.json").is_file()
     names = runner.output(runner.podman_user_argv(["ps", "--format", "{{.Names}}"]))
     if f"{s.app_pod}-db" not in names.splitlines():
-        warn(f"restore: the {s.app_pod}-db container is not running — start the stack "
-             f"first ('carlos-ctl play')")
+        hint = "finish-install --database-only" if pending else "play"
+        warn(f"restore: the {s.app_pod}-db container is not running. Run carlos-ctl {hint}")
         return False
 
     # Stage the dump to a 0600 file and verify its footer before touching the
@@ -2145,8 +2149,6 @@ def _restore_pitr(ctx: BackupContext, argv: List[str]) -> bool:
         # transactions and corrupt the freshly loaded database — every
         # refusal here still runs BEFORE the destructive load. Returns the
         # replay list ([] = base-dump-only), or None to refuse the restore.
-        managed_restore = False
-
         def fetch_chain(app_stopped: bool = False) -> Optional[List[str]]:
             nonlocal scratch
             # Refusals after the app-stop must say so and name the recovery
@@ -2432,8 +2434,6 @@ def _restore_pitr(ctx: BackupContext, argv: List[str]) -> bool:
         # prompt or between the ship and the load. Stop only the carlos +
         # drugref containers — NOT the pod (the db is in the same pod and the
         # restore needs it up). Managed restores must pass acceptance again.
-        from . import install
-        managed_restore = install.begin_restore(runner, snap)
         for app_ctr in (f"{s.app_pod}-carlos", f"{s.app_pod}-drugref"):
             if app_ctr in names.splitlines():
                 log(f"restore: stopping {app_ctr} so it cannot write during the overwrite")
@@ -2486,6 +2486,10 @@ def _restore_pitr(ctx: BackupContext, argv: List[str]) -> bool:
         # shape) — the live restore runs in anger on a possibly degraded
         # host, so it must not need 2x the dump in free space nor risk
         # leaking a second plaintext PHI file.
+        # A failed final ship or invalid replay chain leaves the DB untouched.
+        # Invalidate release acceptance only when the live load is about to start.
+        if managed_restore and not install.begin_restore(runner, snap):
+            raise CtlError("release state changed during restore")
         log("restore: loading the dump into the live database")
         if not _pipe_filtered_dump(
             runner, dump_file,
@@ -2604,12 +2608,15 @@ def _restore_pitr(ctx: BackupContext, argv: List[str]) -> bool:
                 warn("restore: could not re-anchor the chain identity — the next binlog "
                      "ship may refuse until CARLOS_ACCEPT_NEW_BINLOG_IDENTITY=1 is set once")
         if managed_restore:
-            install.complete_restore(s)
+            install.complete_restore(s, rewound=bool(stop))
             log("Restore complete. Review release-status and run carlos-ctl finish-install "
                 "to validate the restored database and restart the matching release")
         else:
             log("restore complete — restart the app so it reconnects: carlos-ctl play")
-        if stop:
+        if stop and managed_restore:
+            warn("Point-in-time restore. Finish-install requires a new full backup and "
+                 "restore drill before reopening the clinic.")
+        if stop and not managed_restore:
             # The local binlog chain still carries the DISCARDED timeline tail
             # (events past the stop instant, plus anything the abandoned
             # timeline wrote). A later restore-to-latest would replay that
@@ -2627,11 +2634,12 @@ def _restore_pitr(ctx: BackupContext, argv: List[str]) -> bool:
         # true DR rebuild those are only root. Point the operator at the
         # idempotent re-provisioner rather than leaving login failures to be
         # diagnosed from Tomcat stack traces.
-        log(
-            "NOTE: database ACCOUNTS/GRANTS are not part of the dump (system schemas are "
-            "excluded) — on a rebuilt host run 'carlos-ctl db-users' after play to "
-            "re-provision the least-privilege app/drugref/backup/exporter accounts"
-        )
+        if not managed_restore:
+            log(
+                "NOTE: database ACCOUNTS/GRANTS are not part of the dump (system schemas are "
+                "excluded) — on a rebuilt host run 'carlos-ctl db-users' after play to "
+                "re-provision the least-privilege app/drugref/backup/exporter accounts"
+            )
         return True
     finally:
         with contextlib.suppress(OSError):

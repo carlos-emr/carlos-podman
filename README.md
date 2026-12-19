@@ -3077,9 +3077,18 @@ sudo CARLOS_RESTORE_CONFIRMED=carlos carlos-ctl backup restore
 sudo carlos-ctl backup restore --stop-datetime='2026-07-05 14:30:00'
 # From a specific snapshot (not the latest):
 sudo carlos-ctl backup restore --snapshot=<restic-snapshot-id>
-# Afterwards, restart the app so it reconnects:
-sudo carlos-ctl play
+# After a successful managed restore, check the release and validate before restarting.
+sudo carlos-ctl release-status
+sudo carlos-ctl finish-install
+# For an unmanaged installation, use sudo carlos-ctl play instead.
 ```
+
+For [managed releases](docs/managed-release.md#existing-installations-and-recovery),
+restore the matching documents and configuration before `finish-install`.
+After a point-in-time restore the controller requires a fresh full backup
+and restore drill before it reopens the clinic. If a reboot stopped the
+database during a managed restore, use `sudo carlos-ctl finish-install --database-only`
+before retrying the restore.
 
 Documents/config are separate restic tags — recover them directly with
 `restic restore latest --tag files --target /tmp/restore` (any restic — the
@@ -3096,7 +3105,7 @@ app containers are stopped):
    at the copy step). Manual fallback, mirroring what the verb runs:
    `podman exec -it <instance>-app-db bash`, then
    `mariadb-binlog --no-defaults --start-position=<anchor-pos> /tmp/binlog-replay/binlog.0000NN ... | mariadb -uroot -p --init-command='SET SESSION sql_log_bin=0'`.
-3. **After any `--stop-datetime` restore, run `sudo carlos-ctl backup full`
+3. **After an unmanaged `--stop-datetime` restore, run `sudo carlos-ctl backup full`
    immediately** — the local chain still contains the discarded timeline, and
    only a fresh dump (new anchor, `--flush-logs`) fences it off from a later
    restore-to-latest.

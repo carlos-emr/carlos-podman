@@ -572,3 +572,66 @@ def test_mariadb_probe_timeout_bounds_both_calls(mk_runner, monkeypatch):
     monkeypatch.setattr(runner, "podman_user", probe)
     install.wait_database(runner, timeout=3)
     assert len(calls) == 2 and all(0 < timeout <= 3 for timeout in calls)
+
+
+def test_rewind_requires_new_verified_backup_before_writers(cutover, monkeypatch):
+    runner, events, maintenance, pending = cutover
+    s = runner.settings
+    active = install.location(s, "release.json")
+    install.save(active, _record(s, "active"))
+    assert install.begin_restore(runner, "latest")
+    install.complete_restore(s, rewound=True)
+
+    def drill(_runner):
+        assert maintenance.exists() and events[-1] == "validate"
+        events.append("drill")
+        if events.count("drill") == 1:
+            raise CtlError("drill failed")
+        return "b" * 64
+
+    monkeypatch.setattr(install, "snapshot", drill)
+    with pytest.raises(CtlError, match="drill failed"):
+        install.command(runner, "finish-install", [])
+    assert "open" not in events and install.load(pending)["rewound"]
+    assert install.command(runner, "finish-install", []) == 0
+    assert events[-1] == "open" and events.count("drill") == 2
+    assert install.load(active)["recovery_snapshot"] == "b" * 64
+    assert "migrate" not in events
+
+
+def test_recovery_database_only_does_not_advance_checkpoint(cutover, monkeypatch):
+    runner, events, maintenance, pending = cutover
+    s = runner.settings
+    state = dict(_record(s, "current"), action="restore", phase="restoring")
+    install.save(pending, state)
+    with pytest.raises(CtlError, match="fenced"):
+        install.command(runner, "finish-install", ["--database-only"])
+    install.save(maintenance, state)
+    assert install.command(runner, "finish-install", ["--database-only"]) == 0
+    assert events == ["database"]
+    assert install.load(pending) == state and maintenance.is_file()
+    monkeypatch.setattr(install.guard, "datadir_initialized", lambda *_: False)
+    with pytest.raises(CtlError, match="initialized"):
+        install.command(runner, "finish-install", ["--database-only"])
+    assert events == ["database"]
+
+
+@pytest.mark.parametrize("action", ["db-baseline", "upgrade"])
+def test_explicit_first_adoption_after_restore(cutover, monkeypatch, action):
+    runner, events, maintenance, pending = cutover
+    s = runner.settings
+    install.save(
+        pending,
+        dict(
+            _record(s, release.manifest()["release"]),
+            phase="validated",
+            action="upgrade",
+            snapshot="a" * 64,
+        ),
+    )
+    assert install.begin_restore(runner, "latest")
+    install.complete_restore(s)
+    monkeypatch.setattr(install, "snapshot", lambda *_: events.append("backup") or "b" * 64)
+    assert install.command(runner, action, []) == 0
+    assert events.index("backup") < events.index("migrate")
+    assert install.load(install.location(s, "release.json"))["snapshot"] == "b" * 64
