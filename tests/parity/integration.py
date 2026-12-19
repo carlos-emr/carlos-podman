@@ -254,6 +254,23 @@ def run(runner, options):
                 ):
                     raise CtlError(f"restore mismatch in {table}")
             sql("DROP DATABASE parity_restore")
+            # A rebuilt host has no service accounts, since the dump omits mysql.
+            # Exercise the exact recovery path before starting the writers.
+            files = (s.properties_file, s.drugref_properties_file, s.exporter_mycnf_file)
+            credentials = [p.read_bytes() for p in files]
+            sql("SET SESSION sql_log_bin=0; DROP USER " + ", ".join(
+                f"'{account}'@'{host}'"
+                for account in ("carlos", "drugref", "exporter", "carlos_report", "backup")
+                for host in ("localhost", "127.0.0.1")
+                if account != "backup" or host == "localhost"
+            ))
+            # The unsealed backup credential is excluded from the files tier.
+            (s.conf_dir / "restic/backup-db.env").unlink()
+            install.restore_accounts(runner, state)
+            if [p.read_bytes() for p in files] != credentials:
+                raise CtlError("restoring accounts changed the saved credentials")
+            compare()
+            print("Restored service accounts and reporting grants without migrations", flush=True)
         stop()
         podspec.render(s, images)
         start(yaml.safe_load(s.rendered_yaml.read_text()))

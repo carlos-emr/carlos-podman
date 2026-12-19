@@ -146,7 +146,16 @@ The last snapshot column in `release-status` identifies the predecessor
 backup. Supply its full ID with `--snapshot` to select the associated
 images. Later backups on the same release preserve this association. Verify the images and configuration match
 the point in time you are recovering, especially after binlog replay.
-Recover matching documents and configuration before `finish-install`.
+Recover matching documents, configuration and the secrets bundle (if sealed)
+before `finish-install`. MariaDB's system tables are excluded from the dump.
+With the app and WAF still stopped, the controller recreates the CARLOS,
+DrugRef, backup, exporter and reporting accounts using the recovered
+credentials. It verifies the four core logins and resynchronizes the
+selected release's reporting grants. On an unsealed rebuild that lacks
+`conf/restic/backup-db.env`, the controller creates a backup credential
+because the plaintext restic directory is excluded from file backups.
+If account recovery fails, correct the stores and retry `finish-install`.
+The controller preserves the selected recovery point and runs no migrations.
 After a point-in-time or base-dump-only restore, or if you accepted a
 failed final binlog shipment, the controller takes a new full backup and
 requires a successful restore drill before allowing new writes. This keeps

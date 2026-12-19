@@ -18,7 +18,14 @@ import yaml
 from . import backup, dbops, edge, guard, lifecycle2, podspec, release, secrets, validate
 from .config import Settings
 from .runner import Runner
-from .util import CtlError, atomic_write, chown_to_service_user, log
+from .util import (
+    CtlError,
+    atomic_write,
+    chown_to_service_user,
+    first_match,
+    log,
+    properties_unescape_value,
+)
 
 WRITES = {
     "install",
@@ -384,6 +391,21 @@ def begin_restore(runner: Runner, snapshot_id: str) -> bool:
     return True
 
 
+def restore_accounts(runner: Runner, state: Dict[str, Any]) -> None:
+    """Restore grants against the recovered configuration while only MariaDB runs."""
+    lines = effective(runner.settings).splitlines()
+    password = properties_unescape_value(first_match(lines, "db_reporting_password") or "")
+    if first_match(lines, "db_reporting_username") != "carlos_report" or password in (
+        "__SEALED__", "__UNPROVISIONED__"
+    ):
+        raise CtlError("restore the reporting credentials before finish-install")
+    secrets.validate_db_password(password, "reporting")
+    dbops.restore_db_accounts(runner)
+    helper(runner, state, "reporting", report_password=password)
+    # sync-reporting finishes with the same Flyway, schema and grant checks as validate.
+    helper(runner, state, "sync-reporting")
+
+
 def complete_restore(s: Settings, *, rewound: bool = False) -> None:
     pending = location(s, "pending.json")
     record = load(pending)
@@ -549,7 +571,10 @@ def cutover(runner: Runner, verb: str, args: List[str]) -> int:
             helper(runner, state, verb.removeprefix("db-"), args)
     # Startup retries must prove the live database still matches. Never
     # re-run an import merely because its clinical probes were interrupted.
-    helper(runner, state, "validate")
+    if verb == "restore":
+        restore_accounts(runner, state)
+    else:
+        helper(runner, state, "validate")
     if verb == "restore" and state.pop("rewound", False):
         # No timer or external backup can run while pending. Re-anchor the
         # binlogs past the discarded timeline before letting writers resume.

@@ -3090,6 +3090,9 @@ sudo carlos-ctl finish-install
 
 For [managed releases](docs/managed-release.md#existing-installations-and-recovery),
 restore the matching documents and configuration before `finish-install`.
+While the clinic remains offline, this command rebuilds the application,
+backup, exporter and reporting accounts and checks access using the restored
+credentials. If the unsealed backup credential is missing, it creates one.
 After a point-in-time restore, base-dump-only recovery or an accepted gap
 in the final binlog shipment, the controller requires a fresh full backup
 and restore drill before it reopens the clinic. If a reboot stopped the

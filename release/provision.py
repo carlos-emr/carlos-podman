@@ -285,8 +285,13 @@ def main(request):
         return migrate(s, request["demo"])
     if verb == "reporting":
         password = request["report_password"]
+        # Rotation supplies a new random hex value. Recovery may reuse an
+        # operator-selected value from the matching properties file.
         if not re.fullmatch("[a-f0-9]{64}", password):
-            util.die("reporting credential unavailable")
+            raw = util.prop_get(util.PROPERTIES, reporting.PASSWORD_KEY) or ""
+            stored = util.prop_unescape(raw)
+            if not stored or stored == "__SEALED__" or password != stored:
+                util.die("reporting credential unavailable")
         sql("SET SESSION sql_log_bin=0;\n" + reporting.account_sql(password))
         return 0
     if verb == "sync-reporting":

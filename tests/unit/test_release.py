@@ -266,6 +266,9 @@ def cutover(request, mk_runner, monkeypatch):
     monkeypatch.setattr(install, "stop", lambda *a: events.append("stop " + a[1]))
     monkeypatch.setattr(install.dbops, "provision_db_accounts", lambda *_: True)
     monkeypatch.setattr(
+        install, "restore_accounts", lambda *_: events.extend(["accounts", "validate"])
+    )
+    monkeypatch.setattr(
         release,
         "config_diff",
         lambda *a, **k: events.append("config" if k.get("apply") else "plan"),
@@ -484,7 +487,8 @@ def test_restore_uses_recorded_pre_upgrade_target(cutover):
     install.complete_restore(s)
     assert install.command(runner, "finish-install", []) == 0
     assert install.load(current)["images"] == {"carlos": "older"}
-    assert "validate" in events and "migrate" not in events
+    assert events.index("accounts") < events.index("validate") < events.index("open")
+    assert "migrate" not in events
     assert events[-1] == "open" and not maintenance.exists()
 
 
@@ -750,3 +754,85 @@ def test_rotation_reloads_core_and_retry_only_syncs_reporting(mk_runner, monkeyp
     with pytest.raises(CtlError, match="core provisioning incomplete"):
         cli._dispatch("db-sync-reporting", [], runner)
     assert marker.exists()
+
+
+@pytest.mark.parametrize("source", ["files", "sealed", "rebuilt"])
+def test_recover_service_accounts_from_stores(mk_runner, monkeypatch, source):
+    runner = mk_runner("CARLOS_PROVINCE=bc\n")
+    s = runner.settings
+    for path in (s.properties_file, s.drugref_properties_file, s.exporter_mycnf_file):
+        path.parent.mkdir(parents=True, exist_ok=True)
+    app = "db_username=carlos\ndb_password=clinical-key\ndb_reporting_password=report-key\n"
+    drugref = "db_user=drugref\ndb_password=rx-key\n"
+    backup = s.conf_dir / "restic/backup-db.env"
+    saved = "BACKUP_DB_USER=backup\nBACKUP_DB_PASSWORD=db-backup-key\n"
+    monkeypatch.setattr(install.secrets, "need_db_password", lambda *_: "test-only")
+    monkeypatch.setattr(install.secrets, "bundle_available", lambda *_: source == "sealed")
+    if source == "sealed":
+        s.run_secrets_dir.mkdir(parents=True, exist_ok=True)
+        (s.run_secrets_dir / "carlos-db.properties").write_text(app)
+        (s.run_secrets_dir / "drugref-db.properties").write_text(drugref)
+        app = "db_password=__SEALED__\ndb_reporting_password=__SEALED__\n"
+        drugref = "db_password=__SEALED__\n"
+        monkeypatch.setattr(install.secrets, "bundle_get", lambda *_: saved)
+    elif source == "files":
+        backup.parent.mkdir(parents=True, exist_ok=True)
+        backup.write_text(saved)
+    s.properties_file.write_text("db_reporting_username=carlos_report\n" + app)
+    s.drugref_properties_file.write_text(drugref)
+    s.exporter_mycnf_file.write_text("[client]\nuser = exporter\npassword = metrics-key\n")
+    files = (s.properties_file, s.drugref_properties_file, s.exporter_mycnf_file)
+    before = [p.read_bytes() for p in files]
+    events = []
+
+    def helper(_runner, state, verb, **kwargs):
+        assert state["images"]["carlos"] == "restored"
+        if verb == "reporting":
+            assert kwargs["report_password"] == "report-key"
+        events.append(verb)
+
+    monkeypatch.setattr(install, "helper", helper)
+    for _ in range(2):
+        install.restore_accounts(runner, _record(s, "restored"))
+        assert before == [p.read_bytes() for p in files]
+        assert backup.exists() == (source != "sealed")
+    assert events == ["reporting", "sync-reporting"] * 2
+    payloads = [sql for sql in runner.stdins if "CREATE USER" in sql]
+    assert len(payloads) == 2 and payloads[0] == payloads[1]
+    for key in ("clinical-key", "rx-key", "metrics-key"):
+        assert key in payloads[0] and not runner.called_with(key)
+    if source == "rebuilt":
+        assert backup.stat().st_mode & 0o777 == 0o600
+        assert backup.read_text().split("BACKUP_DB_PASSWORD=")[1].strip() in payloads[0]
+    else:
+        assert "db-backup-key" in payloads[0]
+    for login in ("carlos", "drugref", "backup", "exporter"):
+        assert runner.called_with("mariadb", f"-u{login}")
+    runner.script("mariadb", "-udrugref", rc=1)
+    with pytest.raises(CtlError, match="account provisioning failed"):
+        install.restore_accounts(runner, _record(s, "restored"))
+    assert len(events) == 4
+
+
+def test_restore_retries_accounts_without_replaying_data(cutover, monkeypatch):
+    runner, events, maintenance, pending = cutover
+    s = runner.settings
+    install.save(install.location(s, "release.json"), _record(s, "active"))
+    assert install.begin_restore(runner, "a" * 64)
+    install.complete_restore(s, rewound=True)
+
+    def accounts(_runner, state):
+        assert maintenance.exists() and state["images"]["carlos"] == "active"
+        events.append("accounts")
+        if events.count("accounts") == 1:
+            raise CtlError("credential unavailable")
+
+    monkeypatch.setattr(install, "restore_accounts", accounts)
+    monkeypatch.setattr(install, "snapshot", lambda *_: events.append("backup") or "b" * 64)
+    with pytest.raises(CtlError, match="credential unavailable"):
+        install.command(runner, "finish-install", [])
+    assert maintenance.exists() and install.load(pending)["rewound"]
+    assert "backup" not in events and "open" not in events
+    assert install.command(runner, "finish-install", []) == 0
+    assert events.count("accounts") == 2 and "migrate" not in events
+    assert events.index("backup") < events.index("open")
