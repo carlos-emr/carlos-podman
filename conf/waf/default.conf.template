@@ -47,7 +47,16 @@ server_tokens ${SERVER_TOKENS};
 
 map $http_upgrade $connection_upgrade {
     default upgrade;
-    ''      close;
+    ''      '';
+}
+
+# Persistent TLS connection pool to Tomcat's 8443 connector. Empty Connection
+# header on non-upgrade requests ($connection_upgrade above) lets nginx reuse
+# pooled sockets across requests instead of completing a full TLS handshake per
+# asset and AJAX call.
+upstream carlos_backend {
+    server ${BACKEND_UPSTREAM};
+    keepalive 32;
 }
 
 # --- TLS ---------------------------------------------------------------------
@@ -113,6 +122,10 @@ server {
     listen ${SSL_PORT} ssl;
     server_name ${SERVER_NAME} ${CARLOS_SERVER_ALIASES};
 
+    # Fail closed against BREACH on dynamic clinical HTML/JSON/CSRF responses.
+    # Only the vetted static JS/CSS regex location below enables gzip.
+    gzip off;
+
     # As the image's template: body limits are ModSecurity's
     # (MODSEC_REQ_BODY_LIMIT, matching Tomcat's maxPostSize), not nginx's.
     client_max_body_size 0;
@@ -156,10 +169,18 @@ server {
 
     proxy_http_version 1.1;
     proxy_buffering off;
+    # Never spill upstream clinical/PHI responses to container disk temp files.
+    proxy_max_temp_file_size 0;
     proxy_connect_timeout 60s;
     proxy_read_timeout 36000s;
     proxy_redirect off;
     proxy_pass_header Authorization;
+
+    # Keep nginx-headers.conf the single source of truth for caching headers
+    # and strip the internal build-ownership marker before replying to browsers.
+    proxy_hide_header Cache-Control;
+    proxy_hide_header Pragma;
+    proxy_hide_header X-Carlos-Asset-Build;
 
     # --- path-normalisation guard (MUST stay the first regex location) -------
     # nginx and Tomcat normalise in different orders: nginx percent-decodes and
@@ -227,7 +248,7 @@ server {
     location ~* "^/carlos(;[^/]*)?/(login|forcepasswordreset|mfa(;[^/]*)?/loginMfa)[^/]*$" {
         limit_req zone=carlos_login burst=20 nodelay;
         limit_conn carlos_login_conn 12;
-        proxy_pass ${BACKEND};
+        proxy_pass https://carlos_backend;
     }
 
     # --- machine credential routes: SOAP LoginService, OAuth 1.0a token legs --
@@ -239,7 +260,7 @@ server {
     location ~* "^/carlos(;[^/]*)?/ws(;[^/]*)?/(LoginService|oauth(;[^/]*)?/(initiate|token))\b" {
         limit_req zone=carlos_wsauth burst=20 nodelay;
         limit_conn carlos_wsauth_conn 12;
-        proxy_pass ${BACKEND};
+        proxy_pass https://carlos_backend;
     }
 
     # --- OAuth data API and consent page -------------------------------------
@@ -249,7 +270,7 @@ server {
     # connection ceiling (an integration may run several workers).
     location ~* "^/carlos(;[^/]*)?/ws(;[^/]*)?/(services|oauth(;[^/]*)?/authorize)\b" {
         limit_req zone=carlos_wsapi burst=40 nodelay;
-        proxy_pass ${BACKEND};
+        proxy_pass https://carlos_backend;
     }
 
     # --- SOAP token revocation: /carlos/ws/rs/soapTokens ----------------------
@@ -260,7 +281,7 @@ server {
     # into that block, so it is never unthrottled.
     location ~* "^/carlos(;[^/]*)?/ws(;[^/]*)?/rs(;[^/]*)?/soapTokens(;[^/]*)?(/|$)" {
         limit_req zone=carlos_wsrevoke burst=20 nodelay;
-        proxy_pass ${BACKEND};
+        proxy_pass https://carlos_backend;
     }
 
     # --- session REST API: /carlos/ws/rs/ -------------------------------------
@@ -269,7 +290,7 @@ server {
     # catch-all below (nginx takes the first matching regex location).
     location ~* "^/carlos(;[^/]*)?/ws(;[^/]*)?/rs(;[^/]*)?(/|$)" {
         limit_req zone=carlos_wsrest burst=200 nodelay;
-        proxy_pass ${BACKEND};
+        proxy_pass https://carlos_backend;
     }
 
     # --- every other SOAP service under /carlos/ws/ ---------------------------
@@ -279,14 +300,48 @@ server {
     # /ws blocks on purpose: it is the catch-all for the prefix.
     location ~* "^/carlos(;[^/]*)?/ws(;[^/]*)?(/|$)" {
         limit_req zone=carlos_wssoap burst=40 nodelay;
-        proxy_pass ${BACKEND};
+        proxy_pass https://carlos_backend;
+    }
+
+    # --- static JS/CSS compression (Debian parity, BREACH-safe) ---------------
+    # Placed strictly after the path-normalisation guard, every refusal, and
+    # every rate-limited location so it can never pre-empt them. Declares no
+    # add_header or proxy_set_header so inherited security headers, dynamic
+    # $carlos_cache_control/$carlos_pragma, and X-Forwarded-For apply intact.
+    # 403/404 are intercepted into uncompressed text/plain named locations so
+    # Tomcat HTML error pages are never compressed.
+    location ~ "^/carlos/(?:library/(?:fullcalendar|bootstrap|jquery|flatpickr|DataTables)/|js/|css/|share/(?:javascript|css|calendar)/)[^:;]+\.(?:js|css)$" {
+        gzip on;
+        gzip_proxied any;
+        gzip_comp_level 6;
+        gzip_min_length 1024;
+        gzip_vary on;
+        gzip_types application/javascript text/javascript application/x-javascript text/css;
+        proxy_intercept_errors on;
+        error_page 403 = @carlos_static_403;
+        error_page 404 = @carlos_static_404;
+        proxy_pass https://carlos_backend;
+    }
+
+    location @carlos_static_403 {
+        gzip off;
+        types { }
+        default_type text/plain;
+        return 403 "Forbidden\n";
+    }
+
+    location @carlos_static_404 {
+        gzip off;
+        types { }
+        default_type text/plain;
+        return 404 "Not Found\n";
     }
 
     # Everything else — the clinical application — is NOT throttled here (see
     # nginx-limits.conf for why); RateLimitFilter's global flood backstop in
     # the app still applies.
     location / {
-        proxy_pass ${BACKEND};
+        proxy_pass https://carlos_backend;
     }
 
     # /healthz, the loopback-only stub_status, the 50x page (image include).
