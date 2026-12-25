@@ -161,6 +161,13 @@ spec:
         # 8080 connector is loopback-pinned and NOT reachable from here.
         - name: BACKEND
           value: "https://{{ carlos_app_pod }}:8443"
+        # Host:port target for the keepalive `upstream carlos_backend` block in
+        # conf/waf/default.conf.template (nginx `upstream server` rejects a
+        # scheme prefix). BACKEND above is retained alongside it so hosts that
+        # kept a customized default.conf.template referencing ${BACKEND} do not
+        # break across upgrades.
+        - name: BACKEND_UPSTREAM
+          value: "{{ carlos_app_pod }}:8443"
         # PROXY_SSL=on makes the image include its proxy_backend_ssl.conf
         # (proxy_ssl_* directives). PROXY_SSL_CERT/_KEY are the nginx CLIENT
         # cert slots the template interpolates — they MUST be set to real,

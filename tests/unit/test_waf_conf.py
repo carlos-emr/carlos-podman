@@ -1022,3 +1022,193 @@ def test_csrf_token_gate_rules() -> None:
         assert rule.action("phase") == ["2"]
         assert {"pass", "nolog"} <= set(rule.flags)
         assert "deny" not in rule.flags
+
+
+# --- upstream keepalive, PHI temp-file custody, static GZIP & caching ----------
+HEADERS = WAF / "nginx-headers.conf"
+
+
+def _parse_headers_map(variable_name: str) -> Tuple[bool, str, List[Tuple[str, str]]]:
+    parsed = _parse(HEADERS.read_text(encoding="utf-8"))
+    maps = [
+        d for d in parsed.find("map")
+        if len(d.args) == 2 and d.args[1] == variable_name
+    ]
+    assert len(maps) == 1, f"expected one map for {variable_name}, found {len(maps)}"
+    has_volatile = False
+    default_value: Optional[str] = None
+    entries: List[Tuple[str, str]] = []
+    for entry in maps[0].block or []:
+        if entry.name == "volatile" and not entry.args:
+            has_volatile = True
+        elif entry.name == "default" and len(entry.args) == 1:
+            default_value = entry.args[0]
+        else:
+            assert len(entry.args) == 1, (entry.name, entry.args)
+            entries.append((entry.name, entry.args[0]))
+    assert default_value is not None, f"map for {variable_name} lacks default"
+    return has_volatile, default_value, entries
+
+
+def _eval_headers_map(variable_name: str, key: str) -> str:
+    _, default_value, entries = _parse_headers_map(variable_name)
+    for pattern, value in entries:
+        if pattern.startswith("~*"):
+            if re.search(pattern[2:], key, re.IGNORECASE):
+                return value
+        elif pattern.startswith("~"):
+            if re.search(pattern[1:], key):
+                return value
+        elif pattern == key:
+            return value
+    return default_value
+
+
+def _cache_headers(method: str, status: str, uri: str, arg_v: str = "", build: Optional[str] = None) -> Tuple[str, str]:
+    if build is None:
+        build = "current" if re.fullmatch(r"[0-9a-f]{10}", arg_v) else ""
+    cc = _eval_headers_map("$carlos_cache_control", f"{method}:{status}:{build}:{uri}:{arg_v}")
+    pragma = _eval_headers_map("$carlos_pragma", cc)
+    return cc, pragma
+
+
+def test_upstream_keepalive_and_phi_custody_directives(conf: Directive) -> None:
+    # Both BACKEND (custom-template upgrade compatibility) and BACKEND_UPSTREAM must be set.
+    assert _pod_env("BACKEND") == "https://{{ carlos_app_pod }}:8443"
+    assert _pod_env("BACKEND_UPSTREAM") == "{{ carlos_app_pod }}:8443"
+
+    upstreams = [d for d in conf.find("upstream") if d.args == ["carlos_backend"]]
+    assert len(upstreams) == 1
+    assert [d.args for d in upstreams[0].find("server")] == [["${BACKEND_UPSTREAM}"]]
+    assert [d.args for d in upstreams[0].find("keepalive")] == [["32"]]
+
+    conn_maps = [d for d in conf.find("map") if d.args == ["$http_upgrade", "$connection_upgrade"]]
+    assert len(conn_maps) == 1
+    conn_entries = {e.name: e.args for e in conn_maps[0].block or []}
+    assert conn_entries == {"default": ["upgrade"], "": [""]}
+
+    door = _front_door(conf)
+    assert [d.args for d in door.find("gzip")] == [["off"]]
+    assert [d.args for d in door.find("proxy_max_temp_file_size")] == [["0"]]
+    hidden = {d.args[0] for d in door.find("proxy_hide_header")}
+    assert {"Cache-Control", "Pragma", "X-Carlos-Asset-Build"} <= hidden
+    for loc in door.find("location"):
+        for pp in loc.find("proxy_pass"):
+            assert pp.args == ["https://carlos_backend"]
+
+
+def test_static_gzip_location_order_and_uncompressed_error_handlers(conf: Directive) -> None:
+    door = _front_door(conf)
+    locations = door.find("location")
+    gzip_indices = [i for i, loc in enumerate(locations) if [d.args for d in loc.find("gzip")] == [["on"]]]
+    assert len(gzip_indices) == 1
+    gzip_idx = gzip_indices[0]
+    gzip_loc = locations[gzip_idx]
+    assert gzip_loc.args[0] == "~"
+
+    # Strictly after every refusal and every rate-limited location, and before `location /`.
+    for i, loc in enumerate(locations):
+        if loc.find("limit_req") or loc.find("limit_conn") or (loc.find("return") and not loc.args[0].startswith("@")):
+            assert i < gzip_idx, f"location {loc.args} must precede static gzip regex"
+    root_idx = next(i for i, loc in enumerate(locations) if loc.args == ["/"])
+    assert gzip_idx < root_idx
+
+    assert [d.args for d in gzip_loc.find("gzip_proxied")] == [["any"]]
+    assert [d.args for d in gzip_loc.find("gzip_comp_level")] == [["6"]]
+    assert [d.args for d in gzip_loc.find("gzip_min_length")] == [["1024"]]
+    assert [d.args for d in gzip_loc.find("gzip_vary")] == [["on"]]
+    assert set(gzip_loc.find("gzip_types")[0].args) == {
+        "application/javascript", "text/javascript", "application/x-javascript", "text/css",
+    }
+    assert [d.args for d in gzip_loc.find("proxy_intercept_errors")] == [["on"]]
+    assert [d.args for d in gzip_loc.find("error_page")] == [
+        ["403", "=", "@carlos_static_403"],
+        ["404", "=", "@carlos_static_404"],
+    ]
+
+    named = {loc.args[0]: loc for loc in locations if len(loc.args) == 1 and loc.args[0].startswith("@")}
+    for code, handler_name in (("403", "@carlos_static_403"), ("404", "@carlos_static_404")):
+        assert handler_name in named
+        handler = named[handler_name]
+        assert [d.args for d in handler.find("gzip")] == [["off"]]
+        assert [d.args for d in handler.find("default_type")] == [["text/plain"]]
+        assert [t.block for t in handler.find("types")] == [[]]
+        assert handler.find("add_header") == []
+        assert handler.find("proxy_set_header") == []
+        assert [d.args[0] for d in handler.find("return")] == [code]
+
+
+def test_static_gzip_matches_only_vetted_static_js_and_css(conf: Directive) -> None:
+    door = _front_door(conf)
+    gzip_loc = next(loc for loc in door.find("location") if [d.args for d in loc.find("gzip")] == [["on"]])
+    pattern = gzip_loc.args[1]
+
+    for path in (
+        "/carlos/library/fullcalendar/7.2.0/fullcalendar.global.js",
+        "/carlos/library/bootstrap/5.3.8/css/bootstrap.min.css",
+        "/carlos/library/DataTables/DataTables-1.13.11/js/jquery.dataTables.min.js",
+        "/carlos/library/jquery/jquery-3.7.1.min.js",
+        "/carlos/library/jquery/jquery-ui-1.14.2.min.css",
+        "/carlos/library/flatpickr/flatpickr.min.js",
+        "/carlos/js/newEncounterLayout.js",
+        "/carlos/js/encounterLayout.js",
+        "/carlos/css/encounterStyles.css",
+        "/carlos/share/javascript/mainMenu.js",
+        "/carlos/share/css/global.css",
+        "/carlos/share/calendar/calendar.js",
+    ):
+        assert re.search(pattern, path), f"expected gzip match for {path}"
+
+    for path in (
+        "/carlos/provider/providercontrol",
+        "/carlos/js/checkPassword.js.jsp",
+        "/carlos/js/newCaseManagementView.js.jsp",
+        "/carlos/js/validation_example.html",
+        "/carlos/css/evil;x=1.css",
+        "/carlos/images/carlos-logo.png",
+        "/carlos/webfonts/fa-solid-900.woff2",
+        "/carlos/login",
+        "/carlos/ws/LoginService",
+    ):
+        assert not re.search(pattern, path), f"must not gzip {path}"
+
+
+def test_nginx_headers_declares_volatile_fail_closed_cache_maps() -> None:
+    parsed = _parse(HEADERS.read_text(encoding="utf-8"))
+    add_headers = {d.args[0]: d.args[1:] for d in parsed.find("add_header")}
+    assert add_headers["Cache-Control"] == ["$carlos_cache_control", "always"]
+    assert add_headers["Pragma"] == ["$carlos_pragma", "always"]
+
+    cc_volatile, _, _ = _parse_headers_map("$carlos_cache_control")
+    pragma_volatile, _, _ = _parse_headers_map("$carlos_pragma")
+    assert cc_volatile and pragma_volatile
+
+    immutable = ("private, max-age=31536000, immutable", "")
+    day_private = ("private, max-age=86400", "")
+    no_store = ("no-store", "no-cache")
+
+    for method in ("GET", "HEAD"):
+        for status in ("200", "304"):
+            assert _cache_headers(method, status, "/carlos/library/bootstrap/5.3.8/css/bootstrap.min.css") == immutable
+            assert _cache_headers(method, status, "/carlos/library/DataTables/DataTables-1.13.11/js/jquery.dataTables.min.js") == immutable
+            assert _cache_headers(method, status, "/carlos/library/jquery/jquery-3.7.1.min.js") == immutable
+            assert _cache_headers(method, status, "/carlos/library/jquery/jquery-ui-1.14.2.min.css") == immutable
+            assert _cache_headers(method, status, "/carlos/js/newEncounterLayout.js", "a1b2c3d4e5", "current") == immutable
+            assert _cache_headers(method, status, "/carlos/css/encounterStyles.css", "0123456789", "current") == immutable
+            assert _cache_headers(method, status, "/carlos/library/flatpickr/flatpickr.min.js") == day_private
+            assert _cache_headers(method, status, "/carlos/images/carlos-logo.png") == day_private
+            assert _cache_headers(method, status, "/carlos/share/css/global.css") == day_private
+            assert _cache_headers(method, status, "/carlos/share/calendar/calendar.js") == day_private
+            assert _cache_headers(method, status, "/carlos/webfonts/fa-solid-900.woff2") == day_private
+
+    # Non-200/304, mutating methods, wrong build marker, unversioned JS/jQuery/DataTables, JSPs, dynamic routes -> no-store.
+    assert _cache_headers("GET", "302", "/carlos/library/jquery/jquery-3.7.1.min.js") == no_store
+    assert _cache_headers("POST", "200", "/carlos/library/jquery/jquery-3.7.1.min.js") == no_store
+    assert _cache_headers("GET", "200", "/carlos/js/newEncounterLayout.js", "a1b2c3d4e5", "") == no_store
+    assert _cache_headers("GET", "200", "/carlos/js/newEncounterLayout.js", "a1b2c3d4e5", "previous") == no_store
+    assert _cache_headers("GET", "200", "/carlos/js/newEncounterLayout.js", "") == no_store
+    assert _cache_headers("GET", "200", "/carlos/js/newCaseManagementView.js.jsp", "a1b2c3d4e5", "current") == no_store
+    assert _cache_headers("GET", "200", "/carlos/library/jquery/jquery-compat.js") == no_store
+    assert _cache_headers("GET", "200", "/carlos/library/DataTables/i18n/fr.json") == no_store
+    assert _cache_headers("GET", "200", "/carlos/provider/providercontrol") == no_store
+
