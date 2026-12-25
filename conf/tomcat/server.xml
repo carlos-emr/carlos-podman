@@ -90,6 +90,8 @@
     <Connector port="8443" protocol="org.apache.coyote.http11.Http11NioProtocol"
                SSLEnabled="true" scheme="https" secure="true"
                connectionTimeout="20000"
+               keepAliveTimeout="60000"
+               maxKeepAliveRequests="-1"
                maxPostSize="52428800"
                maxSwallowSize="52428800"
                rejectSuspiciousURIs="true"
@@ -170,7 +172,7 @@
              and real client IPs exist only in the waf-access stream. -->
         <Valve className="org.apache.catalina.valves.AccessLogValve"
                directory="/dev" prefix="stdout" suffix=""
-               rotatable="false" buffered="false"
+               rotatable="false" buffered="true"
                requestAttributesEnabled="true"
                pattern="%h %l %u %t &quot;%m %U %H&quot; %s %b %{ms}T"/>
         <!-- Do not leak the Tomcat version or a stack trace / JSP source in

@@ -123,9 +123,11 @@ bulk_insert_buffer_size = 16M
 tmp_table_size = 32M
 max_heap_table_size = 32M
 
+skip-name-resolve
 myisam_recover_options = BACKUP
-key_buffer_size = 128M
-table_open_cache = 400
+key_buffer_size = 16M
+table_open_cache = 2000
+table_definition_cache = 1024
 myisam_sort_buffer_size = 128M
 concurrent_insert = 2
 read_buffer_size = 2M
@@ -136,7 +138,7 @@ innodb_buffer_pool_size = 2G
 innodb_log_file_size = 2G
 innodb_log_buffer_size = 64M
 innodb_file_per_table = 1
-innodb_open_files = 400
+innodb_open_files = 2000
 innodb_flush_method = O_DIRECT
 # Pinned OFF to match the OSCAR-lineage schema (row-format/key-length
 # warnings stay warnings, not errors) — same permissive-mode rationale as
